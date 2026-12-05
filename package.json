@@ -25,7 +25,6 @@
     "cordis.patch.yml",
     "locale/*.json",
     "skills",
-    "docs",
     "icon.svg",
     "NOTICE"
   ],
@@ -61,7 +60,6 @@
   "devDependencies": {
     "@types/node": "^24.19.2",
     "@types/react": "^18.3.31",
-    "saxes": "^6.0.0",
     "typescript": "^5.9.3"
   }
 }

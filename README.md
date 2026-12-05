@@ -54,7 +54,7 @@ flowchart TD
 1. DSH 的 Plugins 页点「添加插件」，填 `dsh-pdf2epub`；
 2. 或 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-pdf2epub`（要钉版本就写 `dsh-pdf2epub@0.0.1`）。
 
-npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1` 起才是插件本体。发布由 GitHub Release 触发，流程见 [docs/RELEASE.md](docs/RELEASE.md)。
+npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1` 起才是插件本体。发布由 GitHub Release 触发，流程见 [docs/RELEASE.md](https://github.com/Solaris136/dsh-pdf2epub/blob/main/docs/RELEASE.md)。
 
 运行时依赖 `mupdf`（渲染与文本层）和 `fflate`（EPUB 打包），随插件安装。
 
@@ -231,15 +231,15 @@ npm run ci           # 完整门禁：check + test + test:harness
 
 源码全是 TypeScript：插件入口 `index.ts` / `client.ts` 与 `src/**/*.ts` 编译到 `dist/`，测试脚本是 `src/**/*.test.mts`、`test/**/*.mts`，编译到 `dist-test/`。`dist/`、`dist-test/` 都是生成的、已 gitignore，仓库里没有手写 JavaScript。
 
-`npm test`：`src/pdf/smoke.mts`、`src/model/test.mts`（64 tests）、`src/epub/test.mts`（31 checks，含 EPUB 2 NCX 回退）、`src/epub/hardening.test.mts`（30）、`test/e2e.mts`（63 场景 582 检查）；跑的是 `dist-test/` 里的编译产物。
+`npm test`：`src/pdf/smoke.mts`、`src/model/test.mts`（64 tests）、`src/epub/test.mts`（31 checks，含 EPUB 2 NCX 回退）、`src/epub/hardening.test.mts`（32）、`test/e2e.mts`（63 场景 582 检查）；跑的是 `dist-test/` 里的编译产物。
 `npm run test:harness`：`host-check`（13，工具 + skill + 唯一路由）、`epub-route-check`（18）、`client-check`（6，加载器契约 + 只注册 `.epub` 阅读器）、`locale-check`（4）、`preview-check`（11）、`route-path`（10）、`security-check`（75，本机无 Edge/Chrome 时浏览器层 SKIP；设置 `PDF2EPUB_REQUIRE_BROWSER=1` 则找不到浏览器即失败）。脚本在 `test/harness/`（`.mts`，编译到 `dist-test/test/harness/`），产物写 `.out/`（已 gitignore）；需要样例书的脚本用 `dist/src/epub/build.js` 运行时自建，读取的 `client.js` / `server.js` 等也是 `dist/` 里的编译产物。`pretest:harness` 负责先跑两次构建，所以干净克隆上直接 `npm run test:harness` 即可。e2e 需要的 `.out/test.pdf` 与 `.out/test-long.pdf` 由 `npm test` 的第一项（`node dist-test/src/pdf/smoke.mjs`）生成；只跑 e2e 前先 `npm run build:test && node dist-test/src/pdf/smoke.mjs`。
-`npm run check`：`check-static` 用 `node --check` 解析 `dist/` + `dist-test/` 里的全部 JS 模块（当前 46 个），校验两个 locale 的键与占位符对齐、`package.json` / `dist/index.js` / `cordis.patch.yml` / 锁文件四处身份一致、`exports` 与 `files` 条目落盘存在；`check-package` 读 `npm pack --dry-run` 的真实清单，要求 17 个运行时条目（其中 `dist/**` 9 个）在包里且不混入 `src/`、`test/`、`dist-test/`、`notes/`、`.github/`、`.out/`、PDF/EPUB 产物。
+`npm run check`：`check-static` 用 `node --check` 解析 `dist/` + `dist-test/` 里的全部 JS 模块（当前 50 个），校验两个 locale 的键与占位符对齐、`package.json` / `dist/index.js` / `cordis.patch.yml` / 锁文件四处身份一致、`exports` 与 `files` 条目落盘存在；`check-package` 读 `npm pack --dry-run` 的真实清单，要求 17 个运行时条目（其中 `dist/**` 9 个）在包里且不混入 `src/`、`test/`、`dist-test/`、`notes/`、`docs/`、`.github/`、`.out/`、PDF/EPUB 产物。
 
 ## 持续集成与合并门禁
 
 `.github/workflows/ci.yml` 在 `push: main`、`pull_request: main` 和手动触发时运行：`static`（静态 + 打包清单）、`test`（Linux Node 20/22/24 + Windows Node 24 跑完整两套测试，真浏览器解析层强制开启）、`ci-ok`（聚合门禁）。
 
-`main` 已开启分支保护：只能通过 PR 合入，必须 `ci-ok` 为绿且分支基于最新 `main`，管理员也不能绕过；禁止 force push 与删除分支。合并方式固定为**平铺**（Rebase / Squash and merge，禁止 merge commit），`main` 的历史是一条直线、没有 merge 节点。也就是**CI 不过，合不进去**。本地复现、改 CI 的注意点和失败排查见 [docs/CI.md](docs/CI.md)。
+`main` 已开启分支保护：只能通过 PR 合入，必须 `ci-ok` 为绿且分支基于最新 `main`，管理员也不能绕过；禁止 force push 与删除分支。合并方式固定为**平铺**（Rebase / Squash and merge，禁止 merge commit），`main` 的历史是一条直线、没有 merge 节点。也就是**CI 不过，合不进去**。本地复现、改 CI 的注意点和失败排查见 [docs/CI.md](https://github.com/Solaris136/dsh-pdf2epub/blob/main/docs/CI.md)。
 
 ## 许可证
 

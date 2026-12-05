@@ -129,6 +129,7 @@ ok(`all ${REQUIRED.length} runtime entries are packed`, missing.length === 0, mi
 
 const FORBIDDEN: Array<[RegExp, string]> = [
   [/^notes\//, 'internal review notes'],
+  [/^docs\//, 'design and CI docs (README links to the repository instead)'],
   [/^test\//, 'test suites'],
   [/^src\//, 'uncompiled TypeScript source'],
   [/^dist-test\//, 'test build output'],

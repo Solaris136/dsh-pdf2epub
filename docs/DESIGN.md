@@ -1,13 +1,13 @@
 # dsh-pdf2epub 设计说明
 
-面向实现者。以代码为真相源：`src/pipeline.js`、`src/model/{prompt,gate,blocks,assemble}.js`、`src/host/server.js`。没核实的写「未验证」，不臆造。
+面向实现者。以代码为真相源：`src/pipeline.ts`、`src/model/{prompt,gate,blocks,assemble}.ts`、`src/host/server.ts`（均已编译到 `dist/src/`；`src/` 只在仓库里，npm 包内是 `dist/`）。没核实的写「未验证」，不臆造。
 
 ## 1. 两段式：页缓存就是中间产物
 
 一次转换其实是两个可以分开跑的阶段：
 
 - **转写**：每页渲染成图、送视觉模型、过哨兵、必要时交叉复核，结果写 `<bookDir>/pages/<dpi>-<provider>_<model>/NNNNN.json`（载荷 `{ version, dpi, model, input, page, ledger, furniture }`）。页与页无依赖，所以这阶段可并发、可中断、可分批。
-- **装配**：`flattenPages → buildChapters → renderChapterHtml → buildEpub`，写 EPUB、`book.json`、`report.json`。这一步只读页记录，`pages/` 里已有的页不再调模型。
+- **装配**：`flattenPages → buildChapters → renderChapterHtml → buildEpub`，写 EPUB、`book.json`、`report.json`。这一步只读页记录，`pages/` 里已有的页不再调模型。EPUB 容器固定是 `OEBPS/content.opf` + `OEBPS/nav.xhtml`（EPUB 3 目录，`<nav epub:type="toc">`）+ `OEBPS/toc.ncx`：NCX 是给只认 EPUB 2 的导入器（Kindle、Adobe Digital Editions、部分国产阅读器）的回退，靠 `<spine toc="ncx">` 挂上，`dtb:uid` 与 `dc:identifier` 相同；EPUB 3 阅读器读 nav、忽略它。
 
 因此大书的工作流是「分批转写 + 最后一次全量装配」：
 
@@ -53,14 +53,14 @@ pages: "1-764"   # 全部命中：零模型调用，直接出书
 | 跨页续接 | 只有 `p`/`verse`、页码相邻、前半未结句、后半不像列表/编号/新句首 | 否则保留 `continues` 并计入 `blocksRejectedJoins` |
 | 跨家具续接 | 同页（或相邻页）两段 `p` 之间只隔着 `page-number`/`footer`/`header`，或一条 `footnote`，且前半未结句 | 缝合；标题、表格、图注、诗行算段落边界，`footnote` 不算：纸上的注印在本页最后一行下面，它站在两半中间正是被劈开的证据 |
 | 注文跨页 | `footnote` 带 `continues` 且上一块也是 `footnote`、页码相邻 | 接成一条注，不留无编号的残段 |
-| 脚注去处 | `footnotePlacement`：`chapter`（默认）把本章注文按印刷顺序收进章末 `<section class="endnotes">`，正文标记 ↔ 注文序号双向 `noteref`/`backlink`；`inline` 就地渲染 `<aside class="footnote">` | 配对靠「字符相同 + 出现顺序」（纸上一页重编号，`①` 一章出现十几次）；找不到标记的注照列，只是不带链接 |
+| 脚注去处 | `footnotePlacement`：`chapter`（默认）把本章注文按印刷顺序收进章末 `<div class="endnotes">`，每条注文是一个普通段落 `<p class="endnote" id="fnN">`，正文标记 ↔ 注文序号双向 `noteref`/`backlink`；`inline` 就地渲染 `<aside class="footnote">`。容器**刻意**不用 `<section>`、`epub:type="endnotes"`、`role="doc-endnotes"`，单条注文也不用 `epub:type="endnote"` / `role="doc-endnote"`：这组语义把整块标成「注释集合」，阅读器可以把它整块抽出正文，微信读书据此让每条注文单独成页、正文随之消失；纯文本块按普通段落排版，双向链接照旧可用 | 配对靠「字符相同 + 出现顺序」（纸上一页重编号，`①` 一章出现十几次）；找不到标记的注照列，只是不带链接 |
 | 空章 | 无正文块的章丢弃；但 `h1` 开的部扉页保留，隐含首章保留 | 章 id 连续，不留空洞 |
 | 目录 | `toc` 块解析成 `<nav epub:type="toc">`；带印刷页码的条目按最近章标题校正 | 距离 ≤2 且长度差 ≤3，等距并列不改 |
 
 ## 4. 版本戳与热重载
 
-- **`LOCAL_MODULE_VERSION`**（`src/pipeline.js`，当前 `13`）：静态 import 的 `?v=` 戳。模块 URL 不含查询串时，ESM 缓存会把子模块永久钉在首次加载的版本上，插件 reload 只重算入口模块。**什么时候 +1**：`src/model/`、`src/epub/`、`src/pdf/`、`src/host/` 下任何文件改动（`pipeline.js` 自身除外）；同一次编辑里本文件每个 `?v=` 都要一起改，否则只有半张图被刷新。被间接 import 的模块（`model/blocks.js` 经 `gate.js`、`epub/css.js` 经 `build.js`）不在范围内。
-- **`PIPELINE_API_VERSION`**（`src/host/server.js`，当前 `3`）：与上者同一次编辑一起 +1。原因：loader 用 `pipeline.js` 的 mtime 做查询串，只改子模块时该文件字节不变，URL 也不变，模块不会重新求值，新 `?v=` 永远解析不到。它是「子模块变了但入口没变」的另一半。
+- **`LOCAL_MODULE_VERSION`**（`src/pipeline.ts`，编译为 `dist/src/pipeline.js`，当前 `13`）：静态 import 的 `?v=` 戳。模块 URL 不含查询串时，ESM 缓存会把子模块永久钉在首次加载的版本上，插件 reload 只重算入口模块。**什么时候 +1**：`src/model/`、`src/epub/`、`src/pdf/`、`src/host/` 下任何文件改动（`pipeline.ts` 自身除外）；同一次编辑里本文件每个 `?v=` 都要一起改，否则只有半张图被刷新。被间接 import 的模块（`model/blocks.ts` 经 `gate.ts`、`epub/css.ts` 经 `build.ts`）不在范围内。
+- **`PIPELINE_API_VERSION`**（`src/host/server.ts`，当前 `3`）：与上者同一次编辑一起 +1。原因：loader 用编译产物 `dist/src/pipeline.js` 的 mtime 做查询串，只改子模块时该文件字节不变，URL 也不变，模块不会重新求值，新 `?v=` 永远解析不到。它是「子模块变了但入口没变」的另一半。
 - 两者都是开发期便利，不是发布机制：每个 reload 过的版本都留在进程的 ESM 缓存里，发布仍需重启宿主后验证。
 
 ## 5. 进度与状态

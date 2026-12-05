@@ -12,16 +12,16 @@
   },
   "type": "module",
   "icon": "./icon.svg",
+  "main": "./index.js",
   "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
+    ".": "./dist/index.js",
+    "./client": "./dist/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
-    "client.js",
-    "src",
+    "dist",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
@@ -29,11 +29,15 @@
     "NOTICE"
   ],
   "scripts": {
-    "pretest": "node src/pdf/smoke.mjs",
-    "test": "node src/model/test.mjs && node src/epub/test.mjs && node src/epub/hardening.test.mjs && node test/e2e.mjs",
-    "test:harness": "node test/harness/host-check.mjs && node test/harness/epub-route-check.mjs && node test/harness/client-check.mjs && node test/harness/locale-check.mjs && node test/harness/preview-check.mjs && node test/harness/route-path.mjs && node test/harness/security-check.mjs && node test/harness/model-select-check.mjs && node test/harness/picker-check.mjs",
-    "check:syntax": "node test/ci/check-static.mjs",
-    "check:package": "node test/ci/check-package.mjs",
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "prepare": "npm run build",
+    "pretest": "npm run build && npm run build:test",
+    "test": "node dist-test/src/pdf/smoke.mjs && node dist-test/src/model/test.mjs && node dist-test/src/epub/test.mjs && node dist-test/src/epub/hardening.test.mjs && node dist-test/test/e2e.mjs",
+    "pretest:harness": "npm run build && npm run build:test",
+    "test:harness": "node dist-test/test/harness/host-check.mjs && node dist-test/test/harness/epub-route-check.mjs && node dist-test/test/harness/client-check.mjs && node dist-test/test/harness/locale-check.mjs && node dist-test/test/harness/preview-check.mjs && node dist-test/test/harness/route-path.mjs && node dist-test/test/harness/security-check.mjs && node dist-test/test/harness/model-select-check.mjs && node dist-test/test/harness/picker-check.mjs",
+    "check:syntax": "npm run build && npm run build:test && node dist-test/test/ci/check-static.mjs",
+    "check:package": "npm run build && npm run build:test && node dist-test/test/ci/check-package.mjs",
     "check": "npm run check:syntax && npm run check:package",
     "ci": "npm run check && npm test && npm run test:harness"
   },
@@ -54,6 +58,9 @@
     "mupdf": "^1.28.6"
   },
   "devDependencies": {
-    "saxes": "^6.0.0"
+    "@types/node": "^24.19.2",
+    "@types/react": "^18.3.31",
+    "saxes": "^6.0.0",
+    "typescript": "^5.9.3"
   }
 }

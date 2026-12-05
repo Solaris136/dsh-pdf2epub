@@ -1,6 +1,30 @@
 # 发布前验收报告（VERIFICATION）
 
-- 仓库：`dsh-pdf2epub`（`<repo>`），分支 `main`，**0 commit、0 remote**；Node v26.13.1 / Windows
+> **历史文档（TypeScript 移植前）——不是当前状态的验收记录。**
+> 本页记录的是移植前那一轮验收：当时源码还是手写的 `.js` / `.mjs`，下面的命令、文件路径、套件数与断言数都
+> 指向**已删除**的源码，不要按这里复跑。它是归档证据，**未被重跑、也不构成移植后的结论**；断言数没有改写，
+> 因为改写等于伪造一次没做过的验收。
+>
+> 当前测试入口与套件数见 [`README.md` §测试](../README.md#测试) 与 [`docs/CI.md` §6](CI.md#6-本地复现)。
+> 移植前的命令到现在的对应关系：
+
+| 移植前的命令（已失效） | 现在 |
+| --- | --- |
+| `node src/model/test.mjs` | `node dist-test/src/model/test.mjs`（先 `npm run build:test`） |
+| `node src/epub/test.mjs` | `node dist-test/src/epub/test.mjs` |
+| `node src/epub/hardening.test.mjs` | `node dist-test/src/epub/hardening.test.mjs` |
+| `node test/e2e.mjs` | `node dist-test/test/e2e.mjs` |
+| `node test/harness/*.mjs` | `node dist-test/test/harness/*.mjs` |
+| `node src/pdf/smoke.mjs` | `node dist-test/src/pdf/smoke.mjs` |
+| `node --check`（18 个手写文件） | `npm run check:syntax`（解析 `dist/` + `dist-test/` 的全部编译模块） |
+| 身份核对里的 `index.js` | `dist/index.js`（源 `index.ts`） |
+
+下列事实也已过期，以仓库当前状态为准：`files` 已不是「八项」，仓库已有 commit 与 remote，`private` 已去掉，
+`docs/` 里那 6 份内部报告已移入 `notes/`。
+
+> 加注：2026-11-24（移植后复核时标注）。
+
+- 仓库：`dsh-pdf2epub`（`<repo>`），分支 `main`，移植当时 **0 commit、0 remote**（现状见上）；Node v26.13.1 / Windows
 - 方式：只读 + 跑测试。未改源码，未执行 `git add/commit/push`，未删除任何文件
 - 结论：**11 条回归全绿，0 条不绿；发布阻断项 4 条**（见 §3）；4 条的处理结果见 §5
 
@@ -112,6 +136,6 @@ Slack token）、**无**邮箱、**无**硬编码 `Bearer`。
 | 3. `private: true` + `files` 收整个 `docs` | 去掉 `private`；`files` 保留 `docs` 目录但内部件已移出，另补 `repository`/`engines`/`scripts` |
 | 4. `mupdf` 是 AGPL-3.0-or-later | 新增 `NOTICE` 声明第三方组件许可；README「许可证」写明核心依赖是 AGPL-3.0-or-later、再分发含该依赖的产物须遵守 AGPL、渲染后端可用 `src/pdf/index.js` 单点替换 |
 
-`npm test` 4 套 + `npm run test:harness` 7 套全绿，断言数与 §1 一致（51 / 30 / 30 / 7 场景 71 检查；34 / 18 / 16 / 5 / 11 / 10 / 76）。
+`npm test` 4 套 + `npm run test:harness` 7 套全绿（移植前的旧套数；现在分别是 5 套与 9 套），断言数与 §1 一致（51 / 30 / 30 / 7 场景 71 检查；34 / 18 / 16 / 5 / 11 / 10 / 76）。
 
 仍未覆盖：`npm pack` 清单实测（同 §4）；`npm test` 里的 `test/e2e.mjs` 仍要求 `.out/test*.pdf` 已存在，首次跑之前需先执行 `node src/pdf/smoke.mjs`。

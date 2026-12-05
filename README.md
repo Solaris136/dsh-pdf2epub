@@ -12,7 +12,7 @@
 
 ## 工作原理
 
-PDF 按 `dpi`（有效上限 150）渲染成页图，每页一次视觉转录，模型按 `src/model/prompt.js` 的 14 条铁律返回结构化块（标题、段落、列表、表格、图注、脚注、页眉页脚等）。页级哨兵做确定性检查：块非空、无控制字符、单块不超过 12000 字符；该页有文本层且基线不少于 120 字符时，转录字数还须落在基线 ±15% 内。哨兵不过先在主模型上带问题重试一次；仍不过、或页面本就没有文本层，则交给 `reviewModels` 交叉复核，按字符相似度选 medoid，一致性低于 0.9 记 `degraded`。装配阶段再做确定性的修复（书眉逐页降级、页码 / 叶码清除、标点归一、标题层级 clamp、括号配对、跨页与跨家具续接），按 `splitLevel` 切章，写出 EPUB 3、`book.json` 和 `report.json`。
+PDF 按 `dpi`（有效上限 150）渲染成页图，每页一次视觉转录，模型按 `src/model/prompt.ts` 的 14 条铁律返回结构化块（标题、段落、列表、表格、图注、脚注、页眉页脚等）。页级哨兵做确定性检查：块非空、无控制字符、单块不超过 12000 字符；该页有文本层且基线不少于 120 字符时，转录字数还须落在基线 ±15% 内。哨兵不过先在主模型上带问题重试一次；仍不过、或页面本就没有文本层，则交给 `reviewModels` 交叉复核，按字符相似度选 medoid，一致性低于 0.9 记 `degraded`。装配阶段再做确定性的修复（书眉逐页降级、页码 / 叶码清除、标点归一、标题层级 clamp、括号配对、跨页与跨家具续接），按 `splitLevel` 切章，写出 EPUB 3、`book.json` 和 `report.json`。
 
 前 3 页按顺序跑：它们的页眉页脚给全书做提示，第 2、3 页还各自拿到上一页的结尾；其余页按 `concurrency` 并发。页与页没有依赖，所以缓存粒度就是页。
 
@@ -62,7 +62,7 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 
 ## 配置项
 
-配置在 `index.js` 的 `Config` 里声明；单次转换的同名字段优先于配置。
+配置在 `index.ts` 的 `Config` 里声明（发布包里只有编译产物 `dist/index.js`，`src/` 不在 tarball 内）；单次转换的同名字段优先于配置。
 
 | 键 | 类型 | 默认 | 范围 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -77,7 +77,7 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 | `language` | string | `zh-CN` | — | 写入 EPUB 的语言标记；也是注释小节标题的语言（中文「注 释」，其他 `Notes`） |
 | `outputDir` | string | 空（PDF 所在目录） | — | 产物根目录，不存在会自动创建 |
 
-数值经 `index.js` 归一化后再由 pipeline clamp 一次；传无法转成数字的值时落到区间下界。
+数值经 `index.ts` 归一化后再由 pipeline clamp 一次；传无法转成数字的值时落到区间下界。
 
 ## 两个使用入口
 
@@ -111,8 +111,8 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 所以默认 `footnotePlacement: "chapter"`，做三件事：
 
 1. **接回被劈开的段落**。页脚注不是段落边界，跨过它把两半缝回去（`flattenPages` 把 `footnote` 当作可以跨越的空隙，和页边页码同等对待）；跨页被劈成两截的同一条注也接回成一条。
-2. **整章收口**。一章的所有注文按印刷顺序收进章末一个 `<section class="endnotes" epub:type="endnotes" role="doc-endnotes">`，标题按 `language` 取「注 释」或 `Notes`。正文里不再出现 `<aside>`，读者读到的正文从头到尾是完整的。
-3. **双向链接**。正文里的 `①` 变成 `<a class="noteref" href="#fn1" epub:type="noteref">`，注文开头的 `①` 变成 `<a class="noteback" href="#fnref1" epub:type="backlink">`。配对靠**字符相等 + 出现顺序**，不靠位置：纸上一页的编号从 `①` 重新数，整章里 `①` 会出现十几次，只有顺序能区分。找不到标记的注（转录时标记丢了，或 `＊` 这类无编号注）照样列出，只是那一侧不带链接。
+2. **整章收口**。一章的所有注文按印刷顺序收进章末一个 `<div class="endnotes">`，标题按 `language` 取「注 释」或 `Notes`；每条注文是一个普通段落 `<p class="endnote" id="fnN">`。这里刻意**不用** `epub:type="endnotes"` / `epub:type="endnote"` 和 `role="doc-endnotes"` / `role="doc-endnote"`：微信读书把带这组语义的集合当成「注释页」，一章的注文被拆成一条一页、正文也随之消失；纯文本块在微信读书里按普通段落分页，在 Apple Books / Kobo 里链接照样可用。正文里不再出现 `<aside>`，读者读到的正文从头到尾是完整的。
+3. **双向链接**。正文里的 `①` 变成 `<a class="noteref" id="fnref1" href="#fn1" epub:type="noteref" role="doc-noteref">`，注文开头的 `①` 变成 `<a class="noteback" href="#fnref1" epub:type="backlink">`（`id="fnref1"` 是回链的落点，去掉它回链就指空）。配对靠**字符相等 + 出现顺序**，不靠位置：纸上一页的编号从 `①` 重新数，整章里 `①` 会出现十几次，只有顺序能区分。找不到标记的注（转录时标记丢了，或 `＊` 这类无编号注）照样列出，只是那一侧不带链接。
 
 `footnotePlacement: "inline"` 保留旧行为，把注文就地渲染成 `<aside class="footnote" epub:type="footnote">`，适合只想弹出脚注、不想跳到章末的阅读器。`footnoteLinks: false` 则保留章末小节但不生成任何跳转，适合正文里所有 `<a>` 都会被染色的阅读器。
 ## 分批转写大书
@@ -191,21 +191,25 @@ pages: "1-40"  →  pages: "41-80"  →  …  →  pages: "1-764"
 - **目录页与正文章题不一致时**，只有带印刷页码的条目会按最近的章标题校正（编辑距离 ≤2、长度差 ≤3；两个标题等距并列则不猜，保留原文）。
 - **公式未特殊处理**：没有 MathML / OMML 通道，只能按纯文本近似。
 - **未支持加密 PDF**：报 `PDF is password protected: <路径>`。
-- **未支持 EPUB2 NCX**：阅读视图按 EPUB 3 nav 解析目录，没有 nav 时回退用 spine 生成。
+- **阅读视图不解析 EPUB 2 NCX**：DSH 里的阅读视图按 EPUB 3 `nav.xhtml` 解析目录，没有 nav 时回退用 spine 生成。生成的书**同时**带 `OEBPS/toc.ncx` 与 `<spine toc="ncx">`，那是给只认 NCX 的 EPUB 2 时代导入器（Kindle、Adobe Digital Editions、部分国产阅读器）的兼容回退；`dtb:uid` 与 `dc:identifier` 相同。
 
 ## 测试
 
 ```bash
-npm ci               # 锁文件安装（CI 用的就是这一步）
-npm run ci           # 完整门禁：check + test + test:harness
-npm test             # 逻辑层 + EPUB + 加固 + e2e（4 套）
+npm ci               # 锁文件安装（CI 用的就是这一步；prepare 会顺带构建 dist/，所以必须装 devDependencies）
+npm run build        # tsc -p tsconfig.json      → dist/（运行时代码）
+npm run build:test   # tsc -p tsconfig.test.json → dist-test/（测试代码）
+npm test             # pretest 先跑两次构建，再跑 5 套编译后的测试
 npm run test:harness # 宿主路由 / 客户端 / 预览 / 模型选择 / 文件选择器 / 安全（9 套）
 npm run check        # 静态检查 + npm pack 清单（不联网、不发模型调用）
+npm run ci           # 完整门禁：check + test + test:harness
 ```
 
-`npm test`：`src/model/test.mjs`（64）、`src/epub/test.mjs`（30）、`src/epub/hardening.test.mjs`（30）、`test/e2e.mjs`（60 场景 565 检查）。
-`npm run test:harness`：`host-check`（44）、`epub-route-check`（18）、`client-check`（16）、`locale-check`（5）、`preview-check`（11）、`route-path`（10）、`security-check`（76，本机无 Edge/Chrome 时浏览器层 SKIP；设置 `PDF2EPUB_REQUIRE_BROWSER=1` 则找不到浏览器即失败）、`model-select-check`、`picker-check`（后两者只打印 OK，不打条数）。脚本在 `test/harness/`，产物写 `.out/`（已 gitignore）；需要样例书的脚本用 `src/epub/build.js` 运行时自建。`pretest`（`node src/pdf/smoke.mjs`）生成 e2e 需要的 `.out/test.pdf` 与 `.out/test-long.pdf`。
-`npm run check`：`test/ci/check-static.mjs` 用 `node --check` 解析全部 29 个 JS 模块，校验两个 locale 的键与占位符对齐、`package.json` / `index.js` / `cordis.patch.yml` / 锁文件四处身份一致、`exports` 与 `files` 条目落盘存在；`test/ci/check-package.mjs` 读 `npm pack --dry-run` 的真实清单，要求 17 个运行时条目在包里且不混入 `notes/`、`test/`、`.github/`、`.out/`、PDF/EPUB 产物。
+源码全是 TypeScript：插件入口 `index.ts` / `client.ts` 与 `src/**/*.ts` 编译到 `dist/`，测试脚本是 `src/**/*.test.mts`、`test/**/*.mts`，编译到 `dist-test/`。`dist/`、`dist-test/` 都是生成的、已 gitignore，仓库里没有手写 JavaScript。
+
+`npm test`：`src/pdf/smoke.mts`、`src/model/test.mts`（64 tests）、`src/epub/test.mts`（31 checks，含 EPUB 2 NCX 回退）、`src/epub/hardening.test.mts`（30）、`test/e2e.mts`（60 场景 565 检查）；跑的是 `dist-test/` 里的编译产物。
+`npm run test:harness`：`host-check`（44）、`epub-route-check`（18）、`client-check`（16）、`locale-check`（5）、`preview-check`（11）、`route-path`（10）、`security-check`（76，本机无 Edge/Chrome 时浏览器层 SKIP；设置 `PDF2EPUB_REQUIRE_BROWSER=1` 则找不到浏览器即失败）、`model-select-check`、`picker-check`（后两者只打印 OK，不打条数）。脚本在 `test/harness/`（`.mts`，编译到 `dist-test/test/harness/`），产物写 `.out/`（已 gitignore）；需要样例书的脚本用 `dist/src/epub/build.js` 运行时自建，读取的 `client.js` / `server.js` 等也是 `dist/` 里的编译产物。`pretest:harness` 负责先跑两次构建，所以干净克隆上直接 `npm run test:harness` 即可。e2e 需要的 `.out/test.pdf` 与 `.out/test-long.pdf` 由 `npm test` 的第一项（`node dist-test/src/pdf/smoke.mjs`）生成；只跑 e2e 前先 `npm run build:test && node dist-test/src/pdf/smoke.mjs`。
+`npm run check`：`check-static` 用 `node --check` 解析 `dist/` + `dist-test/` 里的全部 JS 模块（当前 46 个），校验两个 locale 的键与占位符对齐、`package.json` / `dist/index.js` / `cordis.patch.yml` / 锁文件四处身份一致、`exports` 与 `files` 条目落盘存在；`check-package` 读 `npm pack --dry-run` 的真实清单，要求 17 个运行时条目（其中 `dist/**` 9 个）在包里且不混入 `src/`、`test/`、`dist-test/`、`notes/`、`.github/`、`.out/`、PDF/EPUB 产物。
 
 ## 持续集成与合并门禁
 
@@ -219,4 +223,4 @@ npm run check        # 静态检查 + npm pack 清单（不联网、不发模型
 
 核心依赖 `mupdf`（MuPDF.js，Artifex Software）是 **AGPL-3.0-or-later**，与本项目许可不同。因此**再分发包含该依赖的产物时须遵守 AGPL**（例如把插件和 `node_modules` 一起打包分发）。本仓库自身不含 mupdf 源码或二进制，它由用户 `npm install` 时安装。第三方组件清单与各自许可见 `NOTICE`。
 
-若在意许可证兼容性，可替换渲染后端：`src/pdf/index.js` 是对 mupdf 的唯一耦合点。
+若在意许可证兼容性，可替换渲染后端：`src/pdf/index.ts` 是对 mupdf 的唯一耦合点。

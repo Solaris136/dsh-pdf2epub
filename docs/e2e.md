@@ -1,8 +1,8 @@
 # E2E 冒烟（无真实 API、无 DSH 运行时）
 
-`node test/e2e.mjs`：假宿主 + 真 pipeline，产物落在 `.out/e2e/`，结尾打印 `E2E OK` / `E2E FAILED`（失败时 exit 1）。
-前置：`.out/test.pdf`、`.out/test-long.pdf` 已存在；缺失时先跑 `node src/pdf/smoke.mjs` 重新生成。
-只依赖 node 内置模块与 `fflate`，不改 `src/`；直接 `import('./src/pipeline.js')`，模块加载失败即整轮失败（不做任何修补、不走 data: URL）。
+`npm run build && npm run build:test && node dist-test/test/e2e.mjs`：假宿主 + 真 pipeline，产物落在 `.out/e2e/`，结尾打印 `E2E OK` / `E2E FAILED`（失败时 exit 1）。
+前置：`.out/test.pdf`、`.out/test-long.pdf` 已存在；缺失时先跑 `node dist-test/src/pdf/smoke.mjs` 重新生成。
+只依赖 node 内置模块与 `fflate`，不改 `src/`；直接 `import(dist/src/pipeline.js)`（`test/e2e.mts` 里的 `PIPELINE`），模块加载失败即整轮失败（不做任何修补、不走 data: URL）。
 
 ## 五个场景各自证明什么
 

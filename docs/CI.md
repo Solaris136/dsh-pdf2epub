@@ -17,7 +17,7 @@
 
 | job | 内容 | 平台 |
 | --- | --- | --- |
-| `static` | `npm ci` → `npm run check:syntax` → `npm run check:package` | ubuntu-latest / Node 24 |
+| `static` | `npm ci` → `npm run build && npm run build:test` → `npm run check:syntax` → `npm run check:package`（两个 check 内部也会先 `tsc` 构建 `dist/` 与 `dist-test/`；显式那步让构建失败单独可见） | ubuntu-latest / Node 24 |
 | `test` | `npm ci` → `npm test` → `npm run test:harness` | ubuntu-latest × Node 20/22/24，windows-latest × Node 24 |
 | `ci-ok` | 等前两个 job 结束，任一不是 `success` 就失败 | ubuntu-latest |
 
@@ -29,37 +29,43 @@ Node 版本矩阵对应 `package.json` 的 `engines.node: ">=20"`：20 是声明
 LTS 线，Windows 只跑 24 是因为 Windows 相关代码（路径折叠、平台分支）不随 Node 版本变化，
 但整套测试必须证明它在非 POSIX 路径上也成立。
 
+类型定义跟的是 `@types/node@^24`，比 `engines.node` 的 `>=20` 新：用了只有 Node 21+ 才有的 API 也能通过
+`tsc`，却可能只在 Node 20 那条 leg 上运行时才挂（而且只在那条 leg 覆盖到的代码路径上）。判断标准是
+「在 Node 20 上能跑」，不是「类型检查能过」。
+
 ## 3. `static` 检查什么
 
 `npm run check` = `check:syntax` + `check:package`，都是确定性的、不联网、不发模型调用的检查：
 
-`test/ci/check-static.mjs`
+`test/ci/check-static.mts`（编译到 `dist-test/test/ci/check-static.mjs`）
 
-- `node --check` 解析仓库内全部 `.js` / `.mjs`（跳过 `node_modules`、`.out`、`notes`、`runs`）。
+- `node --check` 解析 `dist/` 与 `dist-test/` 里全部编译产物 `.js` / `.mjs`（跳过 `node_modules`、`.out`、`notes`、`runs`）；仓库只有 `.ts` / `.mts` 源码，手写 JavaScript 已删除。
 - `package.json` 与两个 locale JSON 能解析；locale 无空字符串。
 - `locale/zh-CN.json` 与 `locale/en-US.json` 键集合一致，逐键 `{placeholder}` 集合一致。
-- 插件身份四处一致：`package.json` 的 `name`、`index.js` 的 `export const name`、
+- 插件身份四处一致：`package.json` 的 `name`、`dist/index.js` 的 `export const name`、
   `cordis.patch.yml` 的 `id`、`package-lock.json` 的版本与 `package.json` 版本。
 - `exports` 每个目标、`files` 每个条目都真实存在；`files` 不允许点名 `test/`、`notes/`、
   `.out/`、`node_modules/`。
 - `dsh.bundle.patch` 指向存在的文件，`dsh.client.platform` 为 `web` 且 `inject` 非空。
 
-`test/ci/check-package.mjs`
+`test/ci/check-package.mts`（编译到 `dist-test/test/ci/check-package.mjs`）
 
 - 跑 `npm pack --dry-run --json`（不生成 tarball），读真实清单。
-- 17 个运行时条目必须在包里（`index.js`、`client.js`、`src/**` 关键文件、locale、图标、`NOTICE` 等）。
-- 不允许混入 `notes/`、`test/`、`.github/`、`.out/`、`node_modules/`、`package-lock.json`、
+- 17 个运行时条目必须在包里（`dist/index.js`、`dist/client.js`、`dist/src/**` 关键文件、locale、图标、`NOTICE` 等）。
+- 不允许混入 `src/`（未编译源码）、`test/`、`dist-test/`、`notes/`、`.github/`、`.out/`、`node_modules/`、`package-lock.json`、
   PDF / EPUB / `.report.json` / `.book.json` / `.tgz`。
-- 包名版本与 `package.json` 一致，`src/` 至少 10 个文件，清单里每个路径在工作树中存在。
+- 包名版本与 `package.json` 一致，`dist/src/` 至少 10 个文件，清单里每个路径在工作树中存在。
 
 ## 4. `test` 检查什么
 
-`npm test`（4 套，含 `pretest` 生成 PDF）与 `npm run test:harness`（9 套），断言数见 README 的
-「测试」一节。两套命令与本地开发完全一致，CI 不做任何裁剪——唯一的环境差异是浏览器层：
+`npm test`（5 套：PDF 冒烟 + 逻辑 + EPUB + 加固 + e2e）与 `npm run test:harness`（9 套），断言数见 README 的
+「测试」一节。`test` job 里 `npm run test:harness` 会因为 `pretest:harness` 再构建一次（`npm test` 的 `pretest`
+刚构建过，这次是冗余的）——保留它是为了让这条命令在干净克隆上单独跑也成立。两套命令与本地开发完全一致，
+CI 不做任何裁剪——唯一的环境差异是浏览器层：
 
 ### 浏览器层
 
-`test/harness/security-check.mjs` 的「真浏览器解析」层需要 Chrome / Chromium / Edge：
+`test/harness/security-check.mts` 的「真浏览器解析」层需要 Chrome / Chromium / Edge（脚本从 `dist/client.js`、`dist/src/host/server.js` 读客户端与宿主代码，从 `.out/` 读书籍样本）：
 
 - 候选顺序：`PDF2EPUB_CHROMIUM` 环境变量 → Windows 的 Edge/Chrome 安装路径 → Linux 的
   `/usr/bin/google-chrome`、`/opt/google/chrome/chrome`、`/usr/bin/chromium*` → macOS 的
@@ -67,7 +73,7 @@ LTS 线，Windows 只跑 24 是因为 Windows 相关代码（路径折叠、平�
 - 找不到时本地默认**跳过**该层（打印 SKIP，断言数变少，退出码仍为 0）。
 - CI 设置 `PDF2EPUB_REQUIRE_BROWSER=1`，找不到浏览器直接**失败**，避免这一层悄悄从门禁里消失。
   GitHub 托管镜像自带 Chrome（Linux）与 Edge（Windows），所以矩阵里两个平台都能跑满 76 条断言。
-- 本机验证这一层：`PDF2EPUB_REQUIRE_BROWSER=1 node test/harness/security-check.mjs`。
+- 本机验证这一层：`npm run build && npm run build:test && PDF2EPUB_REQUIRE_BROWSER=1 node dist-test/test/harness/security-check.mjs`。
 
 ## 5. 分支保护（合并门禁）
 
@@ -96,14 +102,18 @@ Settings 临时关掉规则、合入、立即恢复——不要把「删掉检�
 ```bash
 npm ci                 # 与 CI 相同的锁文件安装
 npm run check          # 静态 + 打包清单
-npm test               # 逻辑层 / EPUB / 加固 / e2e
-npm run test:harness   # 宿主 / 客户端 / 预览 / 路由 / 安全 / 模型选择 / 选择器
+npm test               # PDF 冒烟 / 逻辑层 / EPUB / 加固 / e2e（pretest 先跑两次构建）
+npm run test:harness   # 宿主 / 客户端 / 预览 / 路由 / 安全 / 模型选择 / 选择器（pretest:harness 先跑两次构建）
 npm run ci             # 以上三步串起来，就是 CI 的全部断言
 ```
 
-单套运行：`node test/e2e.mjs`、`node test/harness/security-check.mjs` 等，脚本都接受直接
-`node` 运行；产物写 `.out/`（已 gitignore）。`pretest`（`node src/pdf/smoke.mjs`）负责生成
-e2e 需要的 `.out/test.pdf` 与 `.out/test-long.pdf`，所以单独跑 `test/e2e.mjs` 前先跑一次它。
+单套运行：`node dist-test/test/e2e.mjs`、`node dist-test/test/harness/security-check.mjs` 等，脚本都接受直接
+`node` 运行；前提是先 `npm run build && npm run build:test`（否则 `dist/`、`dist-test/` 不存在）。产物写 `.out/`（已 gitignore）。e2e 需要的
+`.out/test.pdf` 与 `.out/test-long.pdf` 由 `npm test` 的第一项（`node dist-test/src/pdf/smoke.mjs`）生成，`pretest` 只负责构建；
+所以单独跑 `test/e2e.mts` 前先 `npm run build:test && node dist-test/src/pdf/smoke.mjs`。
+
+`prepare` 会跑 `tsc`，因此源码检出必须装 devDependencies：在有 `src/` 的克隆上 `npm ci --omit=dev` /
+`npm install --production` 会在 `prepare` 里失败，`--omit=dev` 只适用于装有编译产物的消费方。
 
 ## 7. 失败排查
 
@@ -117,7 +127,7 @@ e2e 需要的 `.out/test.pdf` 与 `.out/test-long.pdf`，所以单独跑 `test/e
    悄悄删断言。
 6. **换行符**：仓库用 `.gitattributes` 把检出固定成 LF；测试脚本读取源码时也做了 CRLF 归一化。Windows runner
    默认 `core.autocrlf=true`，曾让 `security-check` 的区域切片找不到跨行标记——只在 Windows 上挂、且报
-   「section banners / normalizeBook not found」时先查这条。
+   「section banners / normalizeBook not found」时先查这条；切片用的是编译后仍存在的标记（`stripActiveMarkup` 段末的 `function stringOr(`），不依赖会被类型擦除顺带删掉的注释。
 7. **重跑**：Actions 页面 → 该次运行 → Re-run failed jobs；或推送新提交触发新一轮。
 
 ## 8. 发布（npm）

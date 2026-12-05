@@ -9,10 +9,11 @@
  * encoding), M3 (entry-name length + Windows device names), M4 (BCP-47) and
  * M5 (cover media type), plus regressions for the clean path.
  *
- * Every generated `.xhtml` / `.opf` / `.xml` entry is parsed with `saxes`, a
- * strict XML parser (devDependency, pure JS, no native build), so a
- * "green test, unreadable book" outcome is impossible: illegal code points,
- * bare ampersands and mismatched tags all fail the parse.
+ * Every generated `.xhtml` / `.opf` / `.xml` entry is scanned by the strict
+ * reader below, so a "green test, unreadable book" outcome is impossible:
+ * illegal code points, bare ampersands, unknown entities and mismatched tags
+ * all fail. The reader is ~100 lines here on purpose — an XML devDependency for
+ * three call sites was a package nobody else in the tree needs.
  *
  * Prints "HARDENING OK (N tests)" and exits 0, or exits 1 on any failure.
  */
@@ -23,7 +24,6 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { strFromU8, unzipSync } from 'fflate';
-import { SaxesParser } from 'saxes';
 
 import {
   DEFAULT_LANGUAGE,
@@ -110,17 +110,175 @@ function book(overrides = {}) {
 
 const XML_ILLEGAL_SCAN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/;
 
-/** Strict-parse one XML document; returns a list of problems (empty = valid). */
-function xmlProblems(name, xml) {
-  const problems = [];
-  try {
-    const parser = new SaxesParser({ fileName: name });
-    parser.on('error', (error) => problems.push(`${name}: ${error.message}`));
-    parser.write(xml).close();
-  } catch (error) {
-    problems.push(`${name}: ${error.message}`);
+/** The five XML entities; anything else without `#` is an error. */
+const XML_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+});
+
+/** One thing the reader saw, in document order. */
+type XmlEvent =
+  | { type: 'open'; name: string; attributes: Record<string, string> }
+  | { type: 'close'; name: string }
+  | { type: 'text'; text: string };
+
+/** Decode one run of character data; throws on a bare or unknown `&`. */
+function decodeXml(raw: string): string {
+  let out = '';
+  let index = 0;
+  for (;;) {
+    const amp = raw.indexOf('&', index);
+    if (amp === -1) return out + raw.slice(index);
+    out += raw.slice(index, amp);
+    const semi = raw.indexOf(';', amp);
+    if (semi === -1) throw new Error(`bare & at character ${amp}`);
+    const body = raw.slice(amp + 1, semi);
+    if (body.startsWith('#')) {
+      const isHex = body[1] === 'x' || body[1] === 'X';
+      const digits = isHex ? body.slice(2) : body.slice(1);
+      const code = Number.parseInt(digits, isHex ? 16 : 10);
+      if (digits === '' || Number.isNaN(code) || code > 0x10ffff) throw new Error(`bad character reference &${body};`);
+      out += String.fromCodePoint(code);
+    } else {
+      const mapped = XML_ENTITIES[body];
+      if (mapped === undefined) throw new Error(`unknown entity &${body};`);
+      out += mapped;
+    }
+    index = semi + 1;
   }
-  return problems;
+}
+
+/** Index of the `>` that closes the tag opening at `start`, quote-aware. */
+function tagEnd(xml: string, start: number): number {
+  let quote = '';
+  for (let at = start + 1; at < xml.length; at += 1) {
+    const char = xml[at];
+    if (quote !== '') {
+      if (char === quote) quote = '';
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '>') return at;
+  }
+  throw new Error('unterminated tag');
+}
+
+const XML_NAME = /[A-Za-z_:][A-Za-z0-9._:-]*/y;
+const XML_ATTRIBUTE = /([A-Za-z_:][A-Za-z0-9._:-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/y;
+
+/** Split the inside of one open tag into a name and its attributes. */
+function openTag(raw: string): { name: string; attributes: Record<string, string>; selfClosing: boolean } {
+  const selfClosing = raw.endsWith('/');
+  const body = selfClosing ? raw.slice(0, -1) : raw;
+  XML_NAME.lastIndex = 0;
+  const name = XML_NAME.exec(body)?.[0];
+  if (name === undefined || name === '') throw new Error(`tag has no name: <${raw}>`);
+  const attributes: Record<string, string> = {};
+  let cursor = XML_NAME.lastIndex;
+  for (;;) {
+    while (cursor < body.length && /\s/.test(body[cursor])) cursor += 1;
+    if (cursor >= body.length) break;
+    XML_ATTRIBUTE.lastIndex = cursor;
+    const match = XML_ATTRIBUTE.exec(body);
+    if (match === null) throw new Error(`malformed attribute near "<${body.slice(cursor, cursor + 24)}"`);
+    const value = match[2] !== undefined ? match[2] : match[3];
+    if (Object.hasOwn(attributes, match[1])) throw new Error(`duplicate attribute ${match[1]}`);
+    attributes[match[1]] = decodeXml(value);
+    cursor = XML_ATTRIBUTE.lastIndex;
+  }
+  return { name, attributes, selfClosing };
+}
+
+/**
+ * Parse one document into flat events, rejecting what a strict reader rejects.
+ *
+ * The subset is what this project generates: elements, attributes, text,
+ * comments, CDATA and the XML declaration. A doctype is skipped, not processed.
+ *
+ * @param xml - document text.
+ * @returns events in document order.
+ * @throws {Error} on anything malformed.
+ */
+function parseXmlDocument(xml: string): XmlEvent[] {
+  const events: XmlEvent[] = [];
+  const stack: string[] = [];
+  let index = 0;
+  let text = '';
+  const flush = (): void => {
+    if (text === '') return;
+    events.push({ type: 'text', text });
+    text = '';
+  };
+  while (index < xml.length) {
+    const lt = xml.indexOf('<', index);
+    if (lt === -1) {
+      text += decodeXml(xml.slice(index));
+      break;
+    }
+    if (lt > index) text += decodeXml(xml.slice(index, lt));
+    if (xml.startsWith('<!--', lt)) {
+      const end = xml.indexOf('-->', lt);
+      if (end === -1) throw new Error('unterminated comment');
+      index = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<![CDATA[', lt)) {
+      const end = xml.indexOf(']]>', lt);
+      if (end === -1) throw new Error('unterminated CDATA section');
+      text += xml.slice(lt + 9, end);
+      index = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const end = xml.indexOf('?>', lt);
+      if (end === -1) throw new Error('unterminated processing instruction');
+      index = end + 2;
+      continue;
+    }
+    if (xml.startsWith('<!', lt)) {
+      const end = xml.indexOf('>', lt);
+      if (end === -1) throw new Error('unterminated declaration');
+      index = end + 1;
+      continue;
+    }
+    const end = tagEnd(xml, lt);
+    const raw = xml.slice(lt + 1, end);
+    index = end + 1;
+    if (raw.startsWith('/')) {
+      const name = raw.slice(1).trim();
+      if (!/^[A-Za-z_:][A-Za-z0-9._:-]*$/.test(name)) throw new Error(`malformed closing tag </${name}>`);
+      const open = stack.pop();
+      if (open !== name) throw new Error(`mismatched </${name}> (open: ${open ?? 'none'})`);
+      flush();
+      events.push({ type: 'close', name });
+      continue;
+    }
+    const tag = openTag(raw);
+    flush();
+    events.push({ type: 'open', name: tag.name, attributes: tag.attributes });
+    if (tag.selfClosing) events.push({ type: 'close', name: tag.name });
+    else stack.push(tag.name);
+  }
+  flush();
+  const unclosed = stack[stack.length - 1];
+  if (unclosed !== undefined) throw new Error(`unclosed <${unclosed}>`);
+  return events;
+}
+
+/** Strict-parse one XML document; returns a list of problems (empty = valid). */
+function xmlProblems(name: string, xml: string): string[] {
+  try {
+    parseXmlDocument(xml);
+    return [];
+  } catch (error) {
+    return [`${name}: ${(error as Error).message}`];
+  }
 }
 
 /**
@@ -196,36 +354,33 @@ function readOpf(xml) {
   const texts = new Map();
   let capture = null;
 
-  const parser = new SaxesParser({ fileName: 'content.opf' });
-  parser.on('error', (error) => {
-    throw new Error(`content.opf: ${error.message}`);
-  });
-  parser.on('opentag', (tag) => {
-    if (tag.name === 'item') {
-      items.push({ ...tag.attributes });
-      return;
+  for (const event of parseXmlDocument(xml)) {
+    if (event.type === 'open') {
+      if (event.name === 'item') {
+        items.push({ ...event.attributes });
+        continue;
+      }
+      if (event.name === 'itemref') {
+        idrefs.push(event.attributes.idref);
+        continue;
+      }
+      if (event.name === 'meta') {
+        capture = `meta:${event.attributes.property ?? event.attributes.name ?? ''}`;
+        texts.set(capture, '');
+        continue;
+      }
+      if (event.name.startsWith('dc:')) {
+        capture = event.name;
+        texts.set(capture, '');
+      }
+      continue;
     }
-    if (tag.name === 'itemref') {
-      idrefs.push(tag.attributes.idref);
-      return;
+    if (event.type === 'text') {
+      if (capture !== null) texts.set(capture, texts.get(capture) + event.text);
+      continue;
     }
-    if (tag.name === 'meta') {
-      capture = `meta:${tag.attributes.property ?? tag.attributes.name ?? ''}`;
-      texts.set(capture, '');
-      return;
-    }
-    if (tag.name.startsWith('dc:')) {
-      capture = tag.name;
-      texts.set(capture, '');
-    }
-  });
-  parser.on('text', (chunk) => {
-    if (capture !== null) texts.set(capture, texts.get(capture) + chunk);
-  });
-  parser.on('closetag', () => {
     capture = null;
-  });
-  parser.write(xml).close();
+  }
   return { items, idrefs, texts };
 }
 
@@ -237,25 +392,22 @@ function readOpfOf(files) {
 function elementText(xml, name) {
   let depth = 0;
   let text = null;
-  const parser = new SaxesParser();
-  parser.on('error', (error) => {
-    throw new Error(error.message);
-  });
-  parser.on('opentag', (tag) => {
-    if (tag.name === name && depth === 0) {
-      depth = 1;
-      text = '';
-    } else if (depth > 0) {
-      depth += 1;
+  for (const event of parseXmlDocument(xml)) {
+    if (event.type === 'open') {
+      if (event.name === name && depth === 0) {
+        depth = 1;
+        text = '';
+      } else if (depth > 0) {
+        depth += 1;
+      }
+      continue;
     }
-  });
-  parser.on('text', (chunk) => {
-    if (depth > 0) text += chunk;
-  });
-  parser.on('closetag', () => {
+    if (event.type === 'text') {
+      if (depth > 0) text += event.text;
+      continue;
+    }
     if (depth > 0) depth -= 1;
-  });
-  parser.write(xml).close();
+  }
   return text;
 }
 
@@ -275,6 +427,34 @@ function orphanEntries(files, items) {
 function codePointName(char) {
   return `U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
 }
+
+/* ------------------------------------------------------------------ *
+ * R1 - the strict reader must actually reject broken XML
+ *
+ * The reader replaced an XML devDependency, so the suite has to prove it
+ * still catches the failures that dependency caught: an unclosed element, a
+ * mismatched close, a bare ampersand, an unknown entity and a value without
+ * quotes. Without these the "every entry parses" checks below could pass on a
+ * reader that accepts anything.
+ * ------------------------------------------------------------------ */
+
+check('R1: the strict reader accepts a well-formed document', () => {
+  eq(xmlProblems('ok', '<?xml version="1.0"?><a x="1" y=\'2\'><b/>t&amp;u</a>').length, 0, 'a valid document was rejected');
+});
+
+check('R1: the strict reader rejects malformed documents', () => {
+  const broken = [
+    ['<a>', 'unclosed element'],
+    ['<a></b>', 'mismatched close'],
+    ['<a>&</a>', 'bare ampersand'],
+    ['<a>&nope;</a>', 'unknown entity'],
+    ['<a b=1/>', 'unquoted attribute'],
+    ['<a b="1" b="2"/>', 'duplicate attribute'],
+  ];
+  for (const [xml, label] of broken) {
+    ok(xmlProblems('bad', xml).length === 1, `the reader accepted ${label}: ${xml}`);
+  }
+});
 
 /* ------------------------------------------------------------------ *
  * S1 - zip mtime must survive any host time zone

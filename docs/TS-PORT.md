@@ -65,7 +65,8 @@ artifacts.
 - Top-level `await` is allowed; `index.ts` already used it.
 - `fflate` ships types. `mupdf` has no `types` field, so `tsconfig.json` maps the
   specifier to `node_modules/mupdf/dist/mupdf.d.ts`; import it normally.
-- `saxes` is test-only; never import it from plugin sources.
+- No XML parser dependency: `src/epub/hardening.test.mts` carries its own strict
+  reader, so the tree has one fewer devDependency to keep in sync.
 
 ## Typing rules
 

@@ -152,31 +152,6 @@ for (const [label, html] of KEEP) {
   ok(label, stripped === expected || stripped.replace(/\s+/g, '') === expected.replace(/\s+/g, ''), stripped)
 }
 
-/* -------------------------------------------------------------------------- */
-/* 1c. the PANEL payload goes through the same filter (M1)                    */
-/* -------------------------------------------------------------------------- */
-
-// The panel renders chapter HTML from `/book` (and from an inline `book` in a
-// `/state` snapshot) through the same `dangerouslySetInnerHTML` the preview
-// uses. Both producers funnel through `normalizeBook`, which is where the
-// review found no filtering at all.
-const normalizeStart = SOURCE.indexOf('function normalizeBook(')
-const normalizeEnd = SOURCE.indexOf('/**\n * Whether a failed request can succeed')
-if (normalizeStart < 0 || normalizeEnd < 0) throw new Error('normalizeBook not found')
-const { normalizeBook } = new Function('stripActiveMarkup', `${SOURCE.slice(normalizeStart, normalizeEnd)}
-return { normalizeBook }`)(stripActiveMarkup)
-
-const hostileChapter = '<p onclick="document.body.dataset.mark=1">a</p>'
-  + '<img/onerror="document.body.dataset.mark=1" src=x>'
-  + '<script>document.body.dataset.mark=1</script>'
-  + '<a href="javascript:document.body.dataset.mark=1">x</a>'
-const panelBook = normalizeBook({ title: 'T', language: 'zh', chapters: [{ id: 'c1', title: 'S', html: hostileChapter }] })
-const panelHtml = panelBook.chapters[0].html
-ok(
-  '1c normalizeBook (the panel path) sanitizes chapter html',
-  !/\son[a-z]+\s*=/i.test(panelHtml) && !/<script/i.test(panelHtml) && !/javascript\s*:/i.test(panelHtml),
-  panelHtml,
-)
 
 // Only the JSX property form counts; the other mentions are documentation.
 const injections = SOURCE.match(/dangerouslySetInnerHTML\s*:/g) ?? []

@@ -8,8 +8,9 @@
  * `POST /run`, `GET /state` — reads and writes the same state table.
  */
 
-import { convertToCanonical, parseSpec, recordArtifacts, registerRoutes } from './src/host/server.js'
+import { convertToCanonical, parseSpec, registerRoutes } from './src/host/server.js'
 import type { PluginContext } from './src/host/server.js'
+import { registerBundledSkill } from './src/host/skill.js'
 import type { CanonicalConversion, ConversionSpec, FootnotePlacement, ResolvedConfig } from './src/types/plugin.js'
 
 /**
@@ -36,6 +37,7 @@ const CONFIG_DEFAULTS = Object.freeze({
   language: 'zh-CN',
   footnotePlacement: 'chapter',
   footnoteLinks: true,
+  textLayer: true,
 })
 
 /** Field ranges, restated here for the fallback path below. */
@@ -152,17 +154,23 @@ export const Config: SchemaNode | undefined = z === null ? undefined : z.object(
   language: z.string().default('zh-CN').description('Language tag written into the EPUB.'),
   footnotePlacement: enumSchema(z, FOOTNOTE_PLACEMENTS).default('chapter').description('Where a page-bottom footnote goes: "chapter" collects every note in an endnotes section at the end of its chapter, so a note cannot split a paragraph the way it did on the printed page; "inline" leaves it where it was printed, as an aside in the flow.'),
   footnoteLinks: z.boolean().default(true).description('With footnotePlacement "chapter": turn the marker in the text into a link to its note and the note\'s number into a link back, for readers that jump between the two. Off leaves both as plain characters.'),
+  textLayer: z.boolean().default(true).description('Read a page from the PDF\'s own text layer instead of rendering and uploading its image, when that layer holds the book\'s text. Saves the page image on every born-digital PDF; a scanned page whose layer is an OCR overlay, names no font, or holds unreadable characters keeps the image path automatically. Turn this off for a book whose text layer is wrong in a way the check cannot see.'),
   outputDir: z.string().description('Output directory; defaults to the PDF\'s own directory.'),
 })
 
 /**
- * Register the model tool and the HTTP routes.
+ * Register the model tool, the HTTP routes and the bundled skill.
+ *
+ * The skill is the batched-conversion workflow (`skills/pdf2epub/SKILL.md`); it
+ * mounts through the Host's skill registry when the profile serves one, and a
+ * profile without skills simply never mounts it - the tool face is unaffected.
  *
  * @param ctx - host context carrying the injected services.
  * @param config - configuration as the host resolved it.
  */
 export function apply(ctx: PluginContext, config?: unknown): void {
   const settings = normalizeConfig(config)
+  registerBundledSkill(ctx)
   ctx.effect(
     () => ctx.tools.register(definePdf2epubTool(ctx, settings)),
     'pdf2epub: tool',
@@ -204,6 +212,8 @@ function normalizeConfig(config: unknown): ResolvedConfig {
   // Anything but an explicit `false` means on: a host that hands the key over as
   // a string ("false") must not silently switch the links off.
   merged.footnoteLinks = merged.footnoteLinks !== false
+  // Same rule, same reason: only a literal `false` forces the image path.
+  merged.textLayer = merged.textLayer !== false
   return merged as unknown as ResolvedConfig
 }
 
@@ -243,7 +253,7 @@ function definePdf2epubTool(ctx: PluginContext, settings: ResolvedConfig): Pdf2e
       'A big book can be converted in batches with pages ("1-5,31-35,73") and excludePages: only the selected pages are rendered and sent to a model, and the per-page cache stays keyed by the whole book, so later batches and the final whole-book run reuse every page already transcribed. Never copy or rename the PDF to split it - that changes the cache identity and throws the whole cache away.',
       'cover renders page 1 as the EPUB cover image; title, author and publisher override the PDF metadata on the book itself (the caller\'s value wins over the PDF\'s, and the PDF\'s over the file name).',
       'Page-bottom footnotes are collected in an endnotes section at the end of their chapter (footnotePlacement "chapter", the default) with each marker linked to its note and each note linked back, so a note cannot be left standing in the middle of the sentence the next page continues; footnotePlacement "inline" keeps them in the flow instead.',
-      'The primary model must accept image input. A long book takes minutes and the call returns only when the EPUB is written; for big documents the panel starts the same conversion as a background job instead.',
+      'The primary model must accept image input. A long book takes minutes and the call returns only when the EPUB is written, so convert a big document in batches with pages and finish with one whole-book run: the per-page cache makes the batches resumable and the final run free of model calls.',
     ].join(' '),
     parameters: {
       type: 'object',
@@ -291,6 +301,10 @@ function definePdf2epubTool(ctx: PluginContext, settings: ResolvedConfig): Pdf2e
         footnoteLinks: {
           type: 'boolean',
           description: 'With footnotePlacement "chapter": link every marker in the text to its note and every note number back to the text. Off leaves both as plain characters. Overrides the configured footnoteLinks.',
+        },
+        textLayer: {
+          type: 'boolean',
+          description: 'Read a page from the PDF\'s own text layer instead of rendering and uploading its image, when that layer holds the book\'s text (the default). The page image is then never produced, which is the single largest per-page cost on a born-digital PDF. A scanned page whose layer is an OCR overlay, names no font, or holds unreadable characters keeps the image path automatically; a page whose text-only call fails outright is retried from the image. Pass false to force every page through the image path, for a book whose text layer is wrong in a way the automatic check cannot see.',
         },
         pages: {
           type: 'string',
@@ -373,9 +387,7 @@ function definePdf2epubTool(ctx: PluginContext, settings: ResolvedConfig): Pdf2e
       const sessionId = agentSessionId(exec)
       const request: ConversionSpec = sessionId === undefined ? spec : { ...spec, sessionId }
       try {
-        const canonical = await convertToCanonical(ctx, settings, request, { signal: exec?.signal })
-        recordArtifacts('tool', canonical)
-        return canonical
+        return await convertToCanonical(ctx, settings, request, { signal: exec?.signal })
       } catch (error) {
         if (exec?.signal?.aborted === true) throw abortedError(error)
         throw error
@@ -422,7 +434,7 @@ function extendSpec(spec: ConversionSpec, args: Record<string, unknown>): Conver
     if (typeof args.cover !== 'boolean') throw new Error('pdf2epub: "cover" must be a boolean')
     extended.cover = args.cover
   }
-  for (const key of ['footnoteLinks'] as const) {
+  for (const key of ['footnoteLinks', 'textLayer'] as const) {
     if (args[key] === undefined) continue
     if (typeof args[key] !== 'boolean') throw new Error(`pdf2epub: "${key}" must be a boolean`)
     extended[key] = args[key]

@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openPdf } from './index.js';
+import { assessTextLayer, openPdf } from './index.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OUT_DIR = path.resolve(HERE, '../../../.out');
@@ -136,6 +136,46 @@ async function main() {
       console.log(
         `hasText=true path: blocks=${plainLong.blockCount} text=${JSON.stringify(plainLong.text)}`,
       );
+
+      // 4d. The text layer must say which face it is set in, and the verdict that
+      // decides whether the pipeline may transcribe from text alone must follow
+      // it. The single-page fixture above is below the 20-character floor, so its
+      // layer is correctly a scan; this one is a typeset page.
+      const face = detailedLong.blocks[0];
+      check(face.font === 'Helvetica', `block font should be "Helvetica", got ${JSON.stringify(face.font)}`);
+      check(face.size === 24, `block size should be 24pt, got ${JSON.stringify(face.size)}`);
+      const typeset = assessTextLayer(detailedLong.blocks, detailedLong.text);
+      check(typeset.usable === true, `a Helvetica page must be readable from text, got ${JSON.stringify(typeset.reason)}`);
+      check(typeset.fonts.includes('Helvetica'), `assessment should report the face, got ${JSON.stringify(typeset.fonts)}`);
+
+      // A layer an OCR pass added is a guess about an image, not the book's text.
+      const box = { x: 0, y: 0, w: 10, h: 10, type: 'text' };
+      const syntheticText = 'ocr overlay text long enough to pass';
+      const synthetic = assessTextLayer(
+        [{ ...box, text: syntheticText, lines: [{ text: syntheticText, font: 'GlyphLessFont', size: 12 }], font: 'GlyphLessFont', size: 12 }],
+        syntheticText,
+      );
+      check(synthetic.usable === false && /OCR/.test(String(synthetic.reason)),
+        `an OCR layer must be refused, got ${JSON.stringify(synthetic)}`);
+
+      // No face named: the build cannot vouch for the characters, so neither can we.
+      const anonymousText = 'no font reported at all here';
+      const anonymous = assessTextLayer(
+        [{ ...box, text: anonymousText, lines: [{ text: anonymousText }] }],
+        anonymousText,
+      );
+      check(anonymous.usable === false, `a layer with no font evidence must be refused, got ${JSON.stringify(anonymous)}`);
+
+      // Glyphs without a character map: complete-looking and worthless.
+      const garbledText = '\uE001\uE002\uE003\uE004\uE005\uE006\uE007\uE008\uE009\uE00A normal words';
+      const garbled = assessTextLayer(
+        [{ ...box, text: garbledText, lines: [{ text: garbledText, font: 'SimSun', size: 10 }], font: 'SimSun', size: 10 }],
+        garbledText,
+      );
+      check(garbled.usable === false && /private-use/.test(String(garbled.reason)),
+        `a layer without a usable character map must be refused, got ${JSON.stringify(garbled)}`);
+      console.log(`text layer: face=${face.font} size=${face.size} usable=${typeset.usable} | `
+        + `OCR refused (${synthetic.reason}) | no-font refused (${anonymous.reason})`);
     } finally {
       longHandle.close();
     }

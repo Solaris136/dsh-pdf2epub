@@ -1,28 +1,22 @@
 /**
  * dsh-pdf2epub — client half (Web platform).
  *
- * Two registrations for the panel, one id (contract §8): the sidebar icon in the
- * list slot `sidebar.panellist` (option `id`) and the panel body in the keyed
- * slot `main` (option `key`). `layout.selectPanel(id)` throws unless both carry
- * the very same string, so `PANEL_ID` is the single source for both.
+ * ONE registration: the `.epub` document preview — the metadata in
+ * `ctx.documentPreviews` and the body in the keyed slot
+ * `sidebar.right.tab.document`, both under `EPUB_PREVIEW_ID`. A book this plugin
+ * wrote can be opened straight from the file tree.
  *
- * A second pair registers the `.epub` document preview (see the contract block
- * further down): the metadata in `ctx.documentPreviews` and the body in the
- * keyed slot `sidebar.right.tab.document`, both under `EPUB_PREVIEW_ID`.
+ * The sidebar panel and everything it used (job polling, model catalogue, the
+ * file/directory pickers, the in-panel reading area) are GONE: conversion is
+ * driven by the `pdf2epub` agent tool through the `pdf2epub` skill, batched and
+ * resumable, with no UI. The five Host routes the panel polled were deleted with
+ * it, so the only HTTP this file still makes is the one below.
  *
  * Everything the browser asks the Host for is plain same-origin HTTP, because a
  * hand-written client cannot mount a `ctx.remote` namespace without Typert
- * codegen (contract §9). The five routes match `src/host/server.js`:
- *   POST /dsh-pdf2epub/run             { input, model?, reviewModels?, dpi?, concurrency? } -> { jobId }
- *   GET  /dsh-pdf2epub/state?jobId=... -> { jobId, phase, page, total, tokens, bookJsonPath, error }
- *   GET  /dsh-pdf2epub/models          -> { default, groups: [{ id, name, models }], failures }
- *   GET  /dsh-pdf2epub/book?path=...   -> { title, author, language, chapters: [{ id, title, level, html }] }
+ * codegen (contract §9). The one route matches `src/host/server.js`:
  *   GET  /dsh-pdf2epub/epub?sessionId=<sid>&path=<path>
  *                                      -> { ok, title, author, language, toc, chapters, css, images }
- *
- * `GET /models` is what feeds the 「模型」 dropdown: it is the built-in model
- * picker's own catalogue, served by the Host because that namespace is not
- * mountable here.
  *
  * `sessionId` is what makes the preview work: the address the body receives
  * carries the *workspace-relative* tail of a file the reader clicked, and the
@@ -46,43 +40,14 @@
  *      `File`, so this is the only fallback there is).
  */
 
-const PANEL_ID = 'pdf2epub'
 const LOCALE_NS = 'pdf2epub'
 
-const RUN_PATH = '/dsh-pdf2epub/run'
-const STATE_PATH = '/dsh-pdf2epub/state'
-const MODELS_PATH = '/dsh-pdf2epub/models'
-const BOOK_PATH = '/dsh-pdf2epub/book'
 const EPUB_PATH = '/dsh-pdf2epub/epub'
 
-/** Poll cadence required by the panel contract. */
-const POLL_MS = 1000
 
-/** Phases after which the Host will not change the job again. */
-const TERMINAL_PHASES = new Set<string>(['done', 'failed'])
 
-/**
- * Suffix a browsed entry must carry to be offered as a PDF, matched
- * case-insensitively (`.PDF` is the same file as `.pdf` on both platforms).
- */
-const PDF_SUFFIX_RE = /\.pdf$/i
 
-/** `accept` value of the file input the Desktop chooser opens behind. */
-const PDF_ACCEPT = 'application/pdf,.pdf'
 
-/**
- * Pipeline phases (`src/host/server.js`) mapped onto the shipped `status.*`
- * copy. Unlisted values are tried as `status.<phase>` before being shown raw.
- */
-const PHASE_COPY: Readonly<Record<string, string>> = Object.freeze({
-  queued: 'status.queued',
-  start: 'status.rendering',
-  page: 'status.transcribing',
-  assemble: 'status.assembling',
-  done: 'status.done',
-  failed: 'status.failed',
-  cancelled: 'status.failed',
-})
 
 /** Renderer id shared by the `.epub` document metadata and its body slot. */
 const EPUB_PREVIEW_ID = 'dsh-pdf2epub/epub'
@@ -142,10 +107,10 @@ const RESOURCE_FILE_PREFIX = 'dsh-resource://file/'
  * absolute path. So this file:
  *   - probes the service at apply time — `typeof ctx.get === 'function'` first
  *     (Cordis' own lookup), then a descriptor read that cannot run a getter —
- *     and, when it is missing, keeps the panel working and only skips this
- *     registration. Nothing in that block may throw: an escaping throw rolls
- *     back every effect `apply` already registered, panel included (`probe-cordis`
- *     §F: `["panel effect registered","panel effect DISPOSED"]`);
+ *     and, when it is missing, skips this registration and nothing else.
+ *     Nothing in that block may throw: an escaping throw rolls back every
+ *     effect `apply` already registered (`probe-cordis` §F:
+ *     `["panel effect registered","panel effect DISPOSED"]`);
  *   - resolves the file twice and sends BOTH answers. `props.useResource` is a
  *     slot standard prop (not a module, so no require is involved) and its
  *     `value.absolutePath` is preferred when the owner passes it. Independently
@@ -157,9 +122,7 @@ const RESOURCE_FILE_PREFIX = 'dsh-resource://file/'
  *
  * The body renders inline instead of in a `sandbox=""` iframe: the Host's
  * `book.css` is scoped onto `EPUB_BOOK_CLASS` and chapter markup is rebuilt from
- * a tag/attribute whitelist before `dangerouslySetInnerHTML`, which is the same
- * injection path the panel uses for its chapters (both go through
- * `stripActiveMarkup`).
+ * a tag/attribute whitelist before `dangerouslySetInnerHTML` (`stripActiveMarkup`).
  */
 
 /* ------------------------------------------------------- EPUB CSS scoping */
@@ -996,7 +959,7 @@ function rewriteImages(html: unknown, images: unknown, basePath?: unknown): stri
  *
  * This is the only defence on the client: the Host never sanitizes, the body
  * renders inline (not in a `sandbox=""` iframe) and `dangerouslySetInnerHTML`
- * is the single injection point — shared by the panel and the preview. A
+ * is the single injection point. A
  * negative filter is not enough: `<img/onerror=…>` needs no click, and the old
  * `\son[a-z]+` pattern missed it because `/` is not whitespace. So the markup is
  * parsed into tags and re-emitted from the whitelist; nothing is copied through
@@ -1093,25 +1056,8 @@ interface EpubBook {
   imagesTruncated: boolean
 }
 
-/** The book the panel renders from `/book` (or an inline `/state` snapshot). */
-interface BookModel {
-  title: string
-  language: string
-  chapters: BookChapter[]
-}
 
-/** One chapter of the panel's book model. */
-interface BookChapter {
-  id: string
-  title: string
-  html: string
-}
 
-/** A normalised Host error field. */
-interface ErrorInfo {
-  code: string
-  message: string
-}
 
 /** An `Error` carrying the extras this bundle attaches to thrown values. */
 interface LocalizedError extends Error {
@@ -1305,8 +1251,7 @@ function clampChapter(index: unknown, length: number): number {
 /**
  * The chapter step a keyboard event asks for.
  *
- * Shared by the panel and the preview so ← / → behave the same in both, and so
- * neither steals the key while the reader is typing or a handler already ran.
+ * It must not steal the key while the reader is typing or a handler already ran.
  *
  * @param event - keydown event.
  * @returns `-1`, `0` or `1`.
@@ -1424,18 +1369,6 @@ function documentTarget(props: unknown, absolutePath?: string): DocumentTarget {
   return { path: filePath, sessionId: typeof sessionId === 'string' ? sessionId : '' }
 }
 
-/**
- * File path of the document a preview body is showing, without the Session.
- *
- * The pair is what the request needs ({@link documentTarget}); this is the bare
- * string for the places that only ask "is there a path at all".
- *
- * @param props - document body props.
- * @returns the path, or `''`.
- */
-function documentFilePath(props: unknown): string {
-  return documentTarget(props, '').path
-}
 
 /**
  * The absolute path the standard `useResource` hook knows for this document.
@@ -1472,8 +1405,8 @@ function useDocumentAbsolutePath(props: unknown): string {
 }
 
 /**
- * Resolve one of the client services the panel/preview need, without an
- * `inject` entry.
+ * Resolve one of the client services the preview needs, without an `inject`
+ * entry.
  *
  * `documentPreviews` is provided with `ctx.reflect.provide`, and whether a
  * third-party bundle may declare it in `inject` is unproven (research §6.3), so
@@ -1484,9 +1417,8 @@ function useDocumentAbsolutePath(props: unknown): string {
  *   - never a plain `ctx[name]` read. On a Cordis context that is a getter that
  *     *throws* for a name this plugin did not declare in `inject`
  *     (`reflect.ts:152-180`: `cannot get property "…" without inject`), and an
- *     escaping throw during `apply` rolls back every effect already registered —
- *     the sidebar panel included. The own-property descriptor is read instead, so
- *     a getter is never invoked.
+ *     escaping throw during `apply` rolls back every effect already registered.
+ *     The own-property descriptor is read instead, so a getter is never invoked.
  *
  * `undefined` means "not installed here"; callers must degrade instead of
  * throwing.
@@ -1517,532 +1449,33 @@ function clientService(ctx: ClientContext | null | undefined, name: string): unk
   }
 }
 
-/* ------------------------------------------------- choosing a local file */
 
-/**
- * The Desktop preload's file-path bridge, when this page is the Desktop app.
- *
- * `preload-app.cjs` exposes `__DSH_HOST_PATHS__` to `dsh-app://app` pages and
- * nothing else, so a plain browser tab never has it. It is the only surface in
- * the whole application that turns a picked `File` back into an **absolute host
- * path** (`electron.webUtils.getPathForFile`, which replaced the removed
- * `File.path`); a page cannot read a path off a `File` by itself, by design.
- *
- * @returns the bridge, or `null` outside Desktop.
- */
-function desktopPathBridge(): DesktopPathBridge | null {
-  if (typeof window !== 'object' || window === null) return null
-  let bridge: DesktopPathBridge | undefined
-  try {
-    bridge = window.__DSH_HOST_PATHS__
-  } catch {
-    // A locked-down window may refuse the property read.
-    return null
-  }
-  if (bridge === null || typeof bridge !== 'object') return null
-  return typeof bridge.pathFor === 'function' ? bridge : null
-}
 
-/** What one pass through a file chooser produced. */
-type ChooserOutcome = { ok: true; path: string } | { ok: false; reason: 'cancelled' | 'unavailable' }
 
-/**
- * Open the operating system's file chooser and resolve the chosen PDF's path.
- *
- * The chooser is the browser's own: an `<input type="file">` clicked inside the
- * user's gesture makes Chromium show the platform "Open" dialog with the
- * `accept` filter applied, which is exactly the native picker with a `.pdf`
- * filter that a Web page is allowed to have. The preload bridge then maps the
- * selected `File` onto its absolute path.
- *
- * Cancellation is not an error: Chromium fires `cancel` on the input (and, on
- * older builds, nothing at all — the promise then simply stays pending until
- * the input is used again). A reported cancel resolves `{ ok: false }` so the
- * caller leaves the typed path untouched.
- *
- * @param bridge - the Desktop path bridge.
- * @param mount - element the input is attached to, if any.
- * @returns the outcome, or `null` when no chooser can be built.
- */
-function choosePdfWithDesktopBridge(bridge: DesktopPathBridge, mount: Element | null): Promise<ChooserOutcome> | null {
-  if (typeof document !== 'object' || document === null) return null
-  if (typeof document.createElement !== 'function') return null
-  let created: HTMLInputElement | null = null
-  try {
-    created = document.createElement('input')
-  } catch {
-    return null
-  }
-  if (created === null || typeof created !== 'object') return null
-  const input: HTMLInputElement = created
 
-  return new Promise<ChooserOutcome>((resolve) => {
-    let settled = false
-    /** Report one outcome once, removing the input and its listeners. */
-    const finish = (outcome: ChooserOutcome): void => {
-      if (settled) return
-      settled = true
-      detachListener(input, 'change', onChange)
-      detachListener(input, 'cancel', onCancel)
-      const parent = input.parentNode
-      if (parent !== null && parent !== undefined && typeof parent.removeChild === 'function') {
-        try {
-          parent.removeChild(input)
-        } catch {
-          // Already detached: nothing left to clean up.
-        }
-      }
-      resolve(outcome)
-    }
-    const onChange = (): void => {
-      const files = input.files
-      const file = files !== null && files !== undefined && files.length > 0 ? files[0] : null
-      if (file === null || file === undefined) {
-        finish({ ok: false, reason: 'cancelled' })
-        return
-      }
-      let absolute = ''
-      try {
-        absolute = bridge.pathFor(file)
-      } catch {
-        absolute = ''
-      }
-      // `getPathForFile` answers '' for a value it cannot map: the caller then
-      // falls back to the in-app picker instead of storing a broken path.
-      finish(typeof absolute === 'string' && absolute !== '' ? { ok: true, path: absolute } : { ok: false, reason: 'unavailable' })
-    }
-    const onCancel = (): void => finish({ ok: false, reason: 'cancelled' })
 
-    input.type = 'file'
-    input.accept = PDF_ACCEPT
-    input.multiple = false
-    if (input.style !== null && typeof input.style === 'object') input.style.display = 'none'
-    if (typeof input.addEventListener === 'function') {
-      input.addEventListener('change', onChange)
-      input.addEventListener('cancel', onCancel)
-    }
-    if (mount !== null && mount !== undefined && typeof mount.appendChild === 'function') {
-      try {
-        mount.appendChild(input)
-      } catch {
-        // A detached input still opens the chooser in Chromium.
-      }
-    }
-    if (typeof input.click === 'function') input.click()
-    else finish({ ok: false, reason: 'unavailable' })
-  })
-}
 
-/** Remove one listener from a node that may be a stub. */
-function detachListener(node: unknown, type: string, listener: () => void): void {
-  if (node === null || node === undefined) return
-  const target = node as { removeEventListener?: (type: string, listener: () => void) => void }
-  if (typeof target.removeEventListener !== 'function') return
-  try {
-    target.removeEventListener(type, listener)
-  } catch {
-    // Nothing to detach from.
-  }
-}
 
-/** The Remote `directoryPicker` namespace, as far as this file calls it. */
-interface DirectoryPickerNamespace {
-  list(path?: unknown, signal?: unknown): unknown
-}
 
-/**
- * The Client `directoryPicker` Remote namespace, when this page has it.
- *
- * A hand-written client reaches it as a plain service: `ctx.remote` is mounted
- * by the API assembly, and the namespace's two verbs are mutually exclusive by
- * construction — the Host composes **one** backend, and
- * `DirectoryPickerController.requireCapability` refuses the verb the other kind
- * owns (`directory-picker/unavailable`). A Desktop Host resolves `native`
- * (`pick`), a remote one `browse` (`list`).
- *
- * @param ctx - Cordis client context.
- * @returns the namespace, or `null` when absent.
- */
-function directoryPickerRemote(ctx: ClientContext): DirectoryPickerNamespace | null {
-  const remote = clientService(ctx, 'remote')
-  if (remote === null || typeof remote !== 'object') return null
-  let picker: unknown
-  try {
-    picker = (remote as Record<string, unknown>).directoryPicker
-  } catch {
-    return null
-  }
-  if (picker === null || typeof picker !== 'object') return null
-  return typeof (picker as Record<string, unknown>).list === 'function' ? picker as DirectoryPickerNamespace : null
-}
 
-/**
- * Unwrap one Remote answer.
- *
- * Generated Remote methods resolve `RemoteResult` (`{ ok, value }` /
- * `{ ok, error }`) instead of rejecting, so a refusal has to be raised here
- * before the value is read.
- *
- * @param result - what the Remote call resolved.
- * @param fallback - message for a refusal that carries none.
- * @returns the success value.
- * @throws when the Host refused the call.
- */
-function remoteValue(result: unknown, fallback: string): unknown {
-  if (result === null || typeof result !== 'object') return result
-  const source = result as Record<string, unknown>
-  if (typeof source.ok !== 'boolean') return result
-  if (source.ok === true) return source.value
-  const failure = source.error
-  const described = failure !== null && typeof failure === 'object' && typeof (failure as Record<string, unknown>).message === 'string'
-    ? (failure as Record<string, string>).message
-    : ''
-  const error = new Error(described === '' ? fallback : described) as LocalizedError
-  if (failure !== null && typeof failure === 'object' && typeof (failure as Record<string, unknown>).code === 'string') error.code = (failure as Record<string, string>).code
-  throw error
-}
 
-/* ------------------------------------------------------ model catalogue */
 
-/**
- * Sentinel value of the 「自定义…」 row.
- *
- * A legal route always contains a slash (`parseRoute` rejects anything else,
- * `src/host/bridge.js:145-150`), so a slash-free string can never collide with
- * a real `provider/model` — the route itself is never parsed back out of this.
- */
-const CUSTOM_MODEL_OPTION = '__custom__'
 
-/** One routable model of the catalogue. */
-interface ModelOption {
-  id: string
-  route: string
-  label: string
-  description: string
-}
 
-/** One provider group of the catalogue. */
-interface ModelGroup {
-  id: string
-  name: string
-  models: ModelOption[]
-}
 
-/** The panel's view of the catalogue, including its loading/empty/failed states. */
-interface ModelCatalogView {
-  phase: string
-  groups: ModelGroup[]
-  defaultRoute: string
-  reason?: string
-}
 
-/** View of the catalogue before the first answer: the panel stays usable. */
-const MODEL_CATALOG_LOADING: Readonly<ModelCatalogView> = Object.freeze({ phase: 'loading', groups: [], defaultRoute: '' })
 
-/** In-flight / settled `session.modelCatalog()` read, shared by every mount. */
-let modelCatalogCache: Promise<ModelCatalogView> | null = null
 
-/** Last settled view, so a remount renders the list instead of the spinner. */
-let modelCatalogView: ModelCatalogView | null = null
 
-/** The `session` namespace of the Remote service, as far as this file calls it. */
-interface ModelCatalogNamespace {
-  modelCatalog(): unknown
-}
 
-/**
- * The `session` namespace of the Client `remote` service, or `null`.
- *
- * `modelCatalog()` is the built-in model picker's own source: a zero-argument
- * `direct` Remote (`dsh-api-session-controller/src/index.ts:343-346`, wire
- * descriptor `lib/typert.host.js:2201`), so no host route and no `inject`
- * declaration is needed (research: `notes/model-catalog.md` §1.1, §3).
- *
- * Probed through `clientService()` for the reason documented there: a plain
- * `ctx.session` read throws for an undeclared name and would roll the panel
- * back. `remote.session` itself is a plain namespace object.
- *
- * @param ctx - Cordis client context.
- * @returns the namespace, or `null`.
- */
-function modelCatalogRemote(ctx: ClientContext): ModelCatalogNamespace | null {
-  const remote = clientService(ctx, 'remote')
-  if (remote === null || typeof remote !== 'object') return null
-  let session: unknown
-  try {
-    session = (remote as Record<string, unknown>).session
-  } catch {
-    return null
-  }
-  if (session === null || typeof session !== 'object') return null
-  return typeof (session as Record<string, unknown>).modelCatalog === 'function' ? session as ModelCatalogNamespace : null
-}
 
-/**
- * Localised text of an `LlmModelBadge`.
- *
- * The wire type is `{ text: string | localized map, tone }`. The platform's
- * built-in picker resolves the map through its own translator; this bundle has
- * no such binding, so a plain string wins and a map falls back to zh then en.
- *
- * @param badge - `ModelCatalogModel.badge`.
- * @returns the badge text, or `''`.
- */
-function modelBadgeText(badge: unknown): string {
-  if (badge === null || typeof badge !== 'object') return ''
-  const source = badge as Record<string, unknown>
-  const text = source.text
-  if (typeof text === 'string') return text.trim()
-  if (text === null || typeof text !== 'object') return ''
-  for (const locale of ['zh', 'en']) {
-    const entry = (text as Record<string, unknown>)[locale]
-    if (typeof entry === 'string' && entry.trim() !== '') return entry.trim()
-  }
-  return ''
-}
 
-/**
- * Flatten a `ModelCatalog` into the panel's option groups.
- *
- * `ModelProviderGroup` is `{ id, name, models }` (`dsh-api-session-controller/
- * src/types.ts:120-132`): **`groups[].id` is the provider id**, which is why the
- * option value is `${group.providerId ?? group.id}/${model.id}`. The route is
- * joined once and handed to the Host whole — the pipeline's `parseRoute` splits
- * on the *first* slash (`src/host/bridge.js:145-150`), so a model id that itself
- * contains slashes survives intact.
- *
- * @param value - `ModelCatalog` from the Remote.
- * @returns view, or null.
- */
-function readModelCatalog(value: unknown): { groups: ModelGroup[]; defaultRoute: string } | null {
-  if (value === null || typeof value !== 'object') return null
-  const source = value as Record<string, unknown>
-  const rawGroups = Array.isArray(source.groups) ? source.groups as unknown[] : []
-  const groups: ModelGroup[] = []
-  for (const group of rawGroups) {
-    if (group === null || typeof group !== 'object') continue
-    const row = group as Record<string, unknown>
-    const provider = typeof row.providerId === 'string' && row.providerId !== ''
-      ? row.providerId
-      : (typeof row.id === 'string' ? row.id : '')
-    if (provider === '') continue
-    const rawModels = Array.isArray(row.models) ? row.models as unknown[] : []
-    const models: ModelOption[] = []
-    for (const model of rawModels) {
-      if (model === null || typeof model !== 'object') continue
-      const entry = model as Record<string, unknown>
-      const id = typeof entry.id === 'string' ? entry.id : ''
-      if (id === '') continue
-      const name = typeof entry.name === 'string' && entry.name.trim() !== '' ? entry.name : id
-      const badge = modelBadgeText(entry.badge)
-      models.push({
-        id,
-        route: `${provider}/${id}`,
-        // `model.name` first, then the id; the badge is an annotation on it.
-        label: badge === '' ? name : `${name} · ${badge}`,
-        description: typeof entry.description === 'string' ? entry.description : '',
-      })
-    }
-    // The host drops empty groups too (`catalog.ts:65-66`); keep that invariant.
-    if (models.length === 0) continue
-    groups.push({
-      id: provider,
-      name: typeof row.name === 'string' && row.name.trim() !== '' ? row.name : provider,
-      models,
-    })
-  }
-  const fallback = source.default
-  const preferred = fallback !== null && typeof fallback === 'object' ? fallback as Record<string, unknown> : null
-  const defaultRoute = preferred !== null
-    && typeof preferred.provider === 'string' && preferred.provider !== ''
-    && typeof preferred.model === 'string' && preferred.model !== ''
-    ? `${preferred.provider}/${preferred.model}`
-    : ''
-  return { groups, defaultRoute }
-}
 
-/**
- * One `session.modelCatalog()` read, normalised for the panel.
- *
- * Every failure mode collapses into a view instead of a rejection: the catalogue
- * is only routable providers, so "no credentials" is an ordinary state, and the
- * panel must fall back to the text input rather than lose the advanced block.
- *
- * @param ctx - Cordis client context.
- * @returns view.
- */
-async function fetchModelCatalog(ctx: ClientContext): Promise<ModelCatalogView> {
-  const served = await fetchServedCatalog()
-  if (served.phase !== 'failed') return served
-  const api = modelCatalogRemote(ctx)
-  if (api === null) return served
-  try {
-    // RemoteResult: `{ ok: true, value }` / `{ ok: false, error }`.
-    const catalog = readModelCatalog(remoteValue(await api.modelCatalog(), 'model catalog unavailable'))
-    if (catalog === null || catalog.groups.length === 0) {
-      return { phase: 'empty', groups: [], defaultRoute: '' }
-    }
-    return { phase: 'ready', groups: catalog.groups, defaultRoute: catalog.defaultRoute }
-  } catch (error) {
-    const reason = typeof served.reason === 'string' && served.reason !== '' ? served.reason : messageOf(error)
-    return { phase: 'failed', groups: [], defaultRoute: '', reason }
-  }
-}
 
-/**
- * Read the catalogue from this plugin's own Host route.
- *
- * The generated `ctx.remote.session.modelCatalog()` namespace only exists for a
- * bundle that declares the API dependency; a hand-written client cannot, so the
- * Host serves the same wire `ModelCatalog` under {@link MODELS_PATH} and that
- * route is read first. The Remote probe above stays as the fallback for a Host
- * that predates the route.
- *
- * @returns the view; `phase: 'failed'` means "ask the Remote next", and carries
- *   why the route refused so the panel can say it if nothing else answers.
- */
-async function fetchServedCatalog(): Promise<ModelCatalogView> {
-  try {
-    const catalog = readModelCatalog(await requestJson(MODELS_PATH, { cache: 'no-store' }))
-    if (catalog === null || catalog.groups.length === 0) {
-      return { phase: 'empty', groups: [], defaultRoute: '', reason: '' }
-    }
-    return { phase: 'ready', groups: catalog.groups, defaultRoute: catalog.defaultRoute }
-  } catch (error) {
-    return { phase: 'failed', groups: [], defaultRoute: '', reason: messageOf(error) }
-  }
-}
 
-/**
- * Read the catalogue at most once per page, and never twice concurrently.
- *
- * Only a settled answer is cached: a failure is forgotten so the next panel
- * mount retries (credentials may have been configured in between).
- *
- * @param ctx - Cordis client context.
- * @returns view.
- */
-function loadModelCatalog(ctx: ClientContext): Promise<ModelCatalogView> {
-  if (modelCatalogCache !== null) return modelCatalogCache
-  modelCatalogCache = fetchModelCatalog(ctx).then((view) => {
-    if (view.phase === 'failed') modelCatalogCache = null
-    else modelCatalogView = view
-    return view
-  })
-  return modelCatalogCache
-}
 
-/** Strip trailing path separators, keeping a root (`/`, `C:\`) whole. */
-function trimTrailingSeparators(text: string): string {
-  let end = text.length
-  while (end > 1 && (text[end - 1] === '\\' || text[end - 1] === '/')) end -= 1
-  // 'C:\' must not collapse to 'C:', which names the drive's current directory.
-  if (end === 2 && /^[A-Za-z]:$/.test(text.slice(0, 2))) return text.slice(0, 3)
-  return text.slice(0, end)
-}
 
-/**
- * Parent of a path, using whichever separator the platform wrote.
- *
- * @param text - a path with or without trailing separators.
- * @returns the parent, or `''` when there is none to name.
- */
-function parentDirectory(text: string): string {
-  const trimmed = trimTrailingSeparators(text)
-  if (trimmed === '') return ''
-  const cut = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'))
-  if (cut < 0) return ''
-  if (cut === 0) return trimmed.slice(0, 1)
-  // 'C:\x' has the drive root as its parent, not 'C:'.
-  if (cut === 2 && /^[A-Za-z]:$/.test(trimmed.slice(0, 2))) return trimmed.slice(0, 3)
-  return trimmed.slice(0, cut)
-}
 
-/**
- * Directory the in-app picker starts in for one typed path.
- *
- * @param input - the panel's current path field.
- * @returns a directory, or `''` to let the Host list the home directory.
- */
-function startDirectoryOf(input: string): string {
-  const text = typeof input === 'string' ? input.trim() : ''
-  if (text === '') return ''
-  if (/[\\/]$/.test(text)) return trimTrailingSeparators(text)
-  return parentDirectory(text)
-}
-
-/**
- * Whether one listing row names a file rather than a directory.
- *
- * The `browse` backend reports **directories only** (its `list` skips every
- * dirent that is neither a directory nor a symlink to one), so no row it sends
- * carries a kind. Rows are therefore directories unless the wire says
- * otherwise; a backend that ever reports files is honoured through `type` /
- * `isDirectory`, and the caller then keeps just the `.pdf` ones.
- *
- * @param entry - one `DirectoryEntry` from a listing.
- * @returns true for a file row.
- */
-function entryIsFile(entry: Record<string, unknown>): boolean {
-  if (typeof entry.type === 'string') return entry.type === 'file'
-  if (typeof entry.isDirectory === 'boolean') return entry.isDirectory === false
-  return false
-}
-
-/** One row of the in-app picker. */
-interface PickerEntry {
-  name: string
-  path: string
-  isFile: boolean
-}
-
-/** The picker state built from one listing. */
-interface ListingView {
-  path: string
-  up: string
-  entries: PickerEntry[]
-}
-
-/**
- * Normalise one listing into picker rows: directories, then `.pdf` files.
- *
- * @param listing - the `DirectoryListing` the Host answered.
- * @returns rows plus the parent target.
- */
-function listingView(listing: unknown): ListingView {
-  const source: Record<string, unknown> = listing !== null && typeof listing === 'object' ? listing as Record<string, unknown> : {}
-  const path = typeof source.path === 'string' ? source.path : ''
-  const directories: PickerEntry[] = []
-  const files: PickerEntry[] = []
-  const rows = Array.isArray(source.entries) ? source.entries as unknown[] : []
-  for (const entry of rows) {
-    if (entry === null || typeof entry !== 'object') continue
-    const row = entry as Record<string, unknown>
-    const name = typeof row.name === 'string' ? row.name : ''
-    const target = typeof row.path === 'string' ? row.path : ''
-    if (name === '' || target === '') continue
-    if (entryIsFile(row)) {
-      if (!PDF_SUFFIX_RE.test(name)) continue
-      files.push({ name, path: target, isFile: true })
-      continue
-    }
-    directories.push({ name, path: target, isFile: false })
-  }
-  const byName = (left: PickerEntry, right: PickerEntry): number => left.name.localeCompare(right.name)
-  directories.sort(byName)
-  files.sort(byName)
-  // The ancestry the Host ships is the reliable "up": it is rooted at the real
-  // filesystem root, which no string operation on the listed path can be sure of.
-  const crumbs = Array.isArray(source.crumbs) ? source.crumbs as unknown[] : []
-  const above = crumbs.length >= 2 ? crumbs[crumbs.length - 2] : null
-  const parent = above !== null && typeof above === 'object' && typeof (above as Record<string, unknown>).path === 'string' && (above as Record<string, unknown>).path !== ''
-    ? (above as Record<string, string>).path
-    : parentDirectory(path)
-  // A filesystem root has no parent to offer: the Host's chain stops there, and
-  // a computed parent of the root is the root itself.
-  const up = parent === path ? '' : parent
-  return { path, up, entries: directories.concat(files) }
-}
 
 /**
  * Fetch and prepare one `.epub` for the reading area.
@@ -2115,22 +1548,6 @@ function isDuplicateLocaleError(error: unknown): boolean {
   return /already/i.test(messageOf(error))
 }
 
-/* ------------------------------------------------------------------ helpers */
-
-/**
- * Read a nested property without throwing on a missing intermediate object.
- * @param root - value to walk.
- * @param keys - path segments.
- * @returns the value, or undefined.
- */
-function readPath(root: unknown, keys: readonly string[]): unknown {
-  let node = root
-  for (const key of keys) {
-    if (node === null || typeof node !== 'object') return undefined
-    node = (node as Record<string, unknown>)[key]
-  }
-  return node
-}
 
 /**
  * First non-empty value of a candidate list (0 and false are kept).
@@ -2178,25 +1595,9 @@ function messageOf(value: unknown): string {
   return String(value)
 }
 
-/**
- * Normalise a Host error field into `{ code, message }`.
- * @param value - Host error payload.
- * @returns normalised error.
- */
-function describeError(value: unknown): ErrorInfo | null {
-  if (value === undefined || value === null || value === '') return null
-  if (typeof value === 'object') {
-    const source = value as Record<string, unknown>
-    const code = typeof source.code === 'string' ? source.code : ''
-    const message = messageOf(value)
-    if (code === '' && message === '') return { code: '', message: 'unrecognised error' }
-    return { code, message }
-  }
-  return { code: '', message: String(value) }
-}
 
 /**
- * An error that carries a locale key so the panel can localise it.
+ * An error that carries a locale key so the preview can localise it.
  * @param localeKey - key in the `pdf2epub` namespace.
  * @param message - untranslated fallback text.
  * @returns the decorated error.
@@ -2218,170 +1619,12 @@ function camelize(code: string): string {
   return parts[0] + parts.slice(1).map(part => part[0].toUpperCase() + part.slice(1)).join('')
 }
 
-/**
- * Parse a comma separated model list.
- * @param text - raw input.
- * @returns trimmed non-empty entries.
- */
-function parseModels(text: string): string[] {
-  return String(text)
-    .split(',')
-    .map(part => part.trim())
-    .filter(part => part !== '')
-}
 
-/**
- * Parse an optional integer field.
- * @param text - raw input.
- * @returns rounded number, or undefined when blank/invalid.
- */
-function parseInteger(text: string): number | undefined {
-  const trimmed = String(text).trim()
-  if (trimmed === '') return undefined
-  const value = Number(trimmed)
-  return Number.isFinite(value) ? Math.round(value) : undefined
-}
 
-/**
- * Format a token count for the status line.
- * @param value - token total.
- * @returns display text.
- */
-function formatTokens(value: unknown): string {
-  const count = numberOrNull(value)
-  if (count === null || count <= 0) return '0'
-  return Math.round(count).toLocaleString('en-US')
-}
 
-/**
- * Format a duration in milliseconds.
- * @param value - milliseconds.
- * @returns `850 ms`, `1.8 s`, `12:03` or `—`.
- */
-function formatDuration(value: unknown): string {
-  const ms = numberOrNull(value)
-  if (ms === null || ms <= 0) return '—'
-  if (ms < 1000) return `${Math.round(ms)} ms`
-  const seconds = ms / 1000
-  if (seconds < 60) return `${seconds.toFixed(1)} s`
-  const total = Math.round(seconds)
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const pad = (part: number): string => String(part).padStart(2, '0')
-  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(total % 60)}` : `${minutes}:${pad(total % 60)}`
-}
 
-/** The job model the panel renders. */
-interface JobModel {
-  jobId: string
-  phase: string
-  page: number
-  total: number
-  tokens: number
-  ms: number
-  startedAt: number
-  error: ErrorInfo | null
-  bookPath: string
-  book: BookModel | null
-}
 
-/**
- * Normalise the progress snapshot the Host serves.
- *
- * The fields the panel contract pins down (a phase, `page`/`total`, tokens,
- * elapsed time, a terminal error) are read directly; the remaining plausible
- * spellings are accepted because a Host/serialiser mismatch must degrade to a
- * readable panel rather than a blank one.
- *
- * @param raw - parsed JSON body.
- * @param startedAt - wall clock when the job was accepted (0 when unknown).
- * @returns panel job model.
- */
-function normalizeState(raw: unknown, startedAt: number = 0): JobModel {
-  if (raw === null || typeof raw !== 'object') throw new Error('state response was not an object')
-  const source = raw as Record<string, unknown>
-  const phaseValue = firstValue([source.phase, source.state, source.status])
-  let phase = typeof phaseValue === 'string' && phaseValue !== '' ? phaseValue : 'idle'
-  if (phase === 'cancelled' || phase === 'canceled' || phase === 'error') phase = 'failed'
-  const pages = source.pages !== null && typeof source.pages === 'object' ? source.pages as Record<string, unknown> : undefined
-  const progress = source.progress !== null && typeof source.progress === 'object' ? source.progress as Record<string, unknown> : undefined
-  const page = numberOrNull(firstValue([source.page, progress?.page, pages?.done, source.currentPage])) ?? 0
-  const total = numberOrNull(firstValue([source.total, source.totalPages, progress?.total, pages?.total])) ?? 0
-  const tokensField = firstValue([source.tokens, source.tokenUsage, source.usage])
-  let tokens: number | null
-  if (tokensField !== null && tokensField !== undefined && typeof tokensField === 'object') {
-    const usage = tokensField as Record<string, unknown>
-    const input = numberOrNull(usage.input) ?? 0
-    const output = numberOrNull(usage.output) ?? 0
-    tokens = numberOrNull(usage.total) ?? (input + output)
-  } else {
-    tokens = numberOrNull(tokensField)
-  }
-  const timing = source.timing !== null && typeof source.timing === 'object' ? source.timing as Record<string, unknown> : undefined
-  const duration = firstValue([source.ms, source.durationMs, source.elapsedMs, source.duration, timing?.totalMs, timing?.elapsedMs])
-  const errorValue = firstValue([source.error, source.failure, phase === 'failed' ? source.message : undefined])
-  const bookPath = firstValue([
-    typeof source.bookJsonPath === 'string' ? source.bookJsonPath : undefined,
-    typeof source.bookPath === 'string' ? source.bookPath : undefined,
-    typeof readPath(source, ['outputs', 'bookJson']) === 'string' ? readPath(source, ['outputs', 'bookJson']) : undefined,
-    typeof readPath(source, ['outputs', 'book']) === 'string' ? readPath(source, ['outputs', 'book']) : undefined,
-    typeof readPath(source, ['report', 'outputs', 'book']) === 'string' ? readPath(source, ['report', 'outputs', 'book']) : undefined,
-    typeof readPath(source, ['book', 'path']) === 'string' ? readPath(source, ['book', 'path']) : undefined,
-  ])
-  const inlineBook = source.book !== null && typeof source.book === 'object' && Array.isArray((source.book as Record<string, unknown>).chapters)
-    ? normalizeBook(source.book)
-    : null
-  // The Host state carries no elapsed time, so the panel measures it: from the
-  // moment the job was accepted to the snapshot being read.
-  const reportedMs = numberOrNull(duration)
-  const measuredMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0
-  return {
-    jobId: typeof source.jobId === 'string' ? source.jobId : '',
-    phase,
-    page,
-    total,
-    tokens: tokens === null ? 0 : tokens,
-    ms: reportedMs ?? measuredMs,
-    startedAt,
-    error: describeError(errorValue),
-    bookPath: typeof bookPath === 'string' ? bookPath : '',
-    book: inlineBook,
-  }
-}
 
-/**
- * Normalise the book payload rendered in the reading area.
- *
- * The chapter bodies are sanitised here rather than at the injection point, so
- * every reader — the panel's `/book` payload, the inline `book` a `/state`
- * snapshot may carry, and the preview — shares one choke point. The panel has no
- * `images[]` to inline, so its images stay whatever the pipeline wrote into the
- * zip (data URLs survive {@link stripActiveMarkup}; a relative `src` survives it
- * too and simply resolves against the app's own origin, which is exactly what
- * the preview's image rewriter then replaces).
- *
- * @param raw - parsed JSON body.
- * @returns book model.
- */
-function normalizeBook(raw: unknown): BookModel {
-  if (raw === null || typeof raw !== 'object') throw new Error('book response was not an object')
-  const source = raw as Record<string, unknown>
-  const chapters: BookChapter[] = Array.isArray(source.chapters)
-    ? (source.chapters as unknown[]).map((chapter, index) => {
-      const row = chapter !== null && typeof chapter === 'object' ? chapter as Record<string, unknown> : {}
-      return {
-        id: typeof row.id === 'string' ? row.id : String(index),
-        title: typeof row.title === 'string' ? row.title : '',
-        html: stripActiveMarkup(typeof row.html === 'string' ? row.html : ''),
-      }
-    })
-    : []
-  return {
-    title: typeof source.title === 'string' ? source.title : '',
-    language: typeof source.language === 'string' ? source.language : '',
-    chapters,
-  }
-}
 
 /**
  * Client statuses that are a 4xx but still worth retrying.
@@ -2415,8 +1658,8 @@ function isPermanentFailure(error: unknown): boolean {
  * Fetch one JSON endpoint, turning non-2xx answers into thrown errors.
  *
  * The thrown error keeps the HTTP status on `.status`, which is what lets the
- * preview avoid offering a retry for a refusal that cannot change (an invalid
- * or oversized archive) while the panel keeps showing the message alone.
+ * preview avoids offering a retry for a refusal that cannot change (an invalid
+ * or oversized archive).
  *
  * @param url - same-origin URL.
  * @param init - fetch options.
@@ -2446,94 +1689,19 @@ async function requestJson(url: string, init?: RequestInit): Promise<Record<stri
   return body as Record<string, unknown>
 }
 
-/** Conversion spec the panel POSTs to `/run`. */
-interface RunPayload {
-  input: string
-  model?: string
-  reviewModels?: string[]
-  dpi?: number
-  concurrency?: number
-}
 
-/**
- * Ask the Host to start a conversion.
- * @param payload - conversion spec (`input`, optional model fields).
- * @returns accepted job.
- */
-async function postRun(payload: RunPayload): Promise<{ jobId: string; startedAt: number }> {
-  const startedAt = Date.now()
-  const body = await requestJson(RUN_PATH, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const jobId = firstValue([
-    typeof body.jobId === 'string' ? body.jobId : undefined,
-    typeof body.id === 'string' ? body.id : undefined,
-    typeof readPath(body, ['job', 'id']) === 'string' ? readPath(body, ['job', 'id']) : undefined,
-  ])
-  if (typeof jobId !== 'string' || jobId === '') throw new Error('run response carried no jobId')
-  return { jobId, startedAt }
-}
 
-/**
- * Read the progress snapshot of one job.
- * @param jobId - Host job id.
- * @param signal - cancellation for unmount.
- * @param startedAt - wall clock when the job was accepted.
- * @returns normalised job model.
- */
-async function fetchState(jobId: string, signal: AbortSignal, startedAt: number): Promise<JobModel> {
-  const query = `${STATE_PATH}?jobId=${encodeURIComponent(jobId)}`
-  return normalizeState(await requestJson(query, { signal, cache: 'no-store' }), startedAt)
-}
 
-/**
- * Read the generated book JSON.
- * @param path - Host path of the book JSON.
- * @param signal - cancellation for unmount.
- * @returns normalised book model.
- */
-async function fetchBook(path: string, signal: AbortSignal): Promise<BookModel> {
-  const query = `${BOOK_PATH}?path=${encodeURIComponent(path)}`
-  const book = normalizeBook(await requestJson(query, { signal, cache: 'no-store' }))
-  if (book.chapters.length === 0) throw localError('error.noChapters', 'book response carried no chapters')
-  return book
-}
 
 /* ------------------------------------------------------- module-level cache */
 
-/** The theme aliases the reading column borrows from the panel. */
+/** The theme aliases the reading column borrows from the page it sits on. */
 interface ThemeTokens {
   bg: string
   color: string
 }
 
-/**
- * Panel state that must survive a main-panel switch. The `main` slot renders
- * only the selected entry, so leaving the panel unmounts it; keeping the last
- * snapshot here is what makes coming back read from memory instead of issuing
- * fresh `/state` and `/book` requests.
- */
-interface RetainedSnapshot {
-  path: string
-  job: JobModel | null
-  book: BookModel | null
-  bookPath: string
-  bookError: LocalizedError | null
-  activeChapter: number
-  readerVisible: boolean
-}
 
-const retained: RetainedSnapshot = {
-  path: '',
-  job: null,
-  book: null,
-  bookPath: '',
-  bookError: null,
-  activeChapter: 0,
-  readerVisible: true,
-}
 
 /** Class that scopes the reading typography; the inline `<style>` uses it. */
 const READER_CLASS = 'dsh-pdf2epub-reader'
@@ -2601,12 +1769,12 @@ const READER_STYLE_TEXT = `
  * The alias custom properties are declared on `body` in the shipped
  * `design-platform.css`, so `document.documentElement` on its own reports
  * nothing. Hence the ordered probe: documentElement first (the contract's
- * wording), then this panel's own element, whose computed style resolves the
+ * wording), then the reader's own element, whose computed style resolves the
  * inherited alias without reading or writing any other node. The returned
  * strings keep the `var(...)` form so a runtime theme switch still repaints;
  * when nothing resolves, the area simply inherits.
  *
- * @param probe - the panel's own root element.
+ * @param probe - the reader's own root element.
  * @returns CSS colour values.
  */
 function pickThemeTokens(probe: Element | null): ThemeTokens {
@@ -2697,62 +1865,13 @@ loader.load({
      * are `zh` and `en`; `zh-CN` / `en-US` are not selectable locale ids.
      */
     const DICT_ZH: Readonly<Record<string, string>> = Object.freeze({
-      'panel.title': 'PDF 转 EPUB',
-      'panel.subtitle': '逐页转录，弱页交叉复核，产出可重排 EPUB 3',
-      'panel.inputPath': '输入 PDF 路径',
-      'panel.start': '开始转换',
-      'panel.cancel': '取消',
-      'panel.rerun': '重新转换',
-      'panel.advanced': '高级',
-      'panel.model': '模型',
-      'panel.modelHint': '留空则使用插件配置的默认模型',
-      'panel.modelCustom': '自定义…',
-      'panel.modelFallback': '无法读取模型清单，请手动填写 provider/model',
-      'panel.modelLoading': '正在读取模型清单…',
-      'panel.modelEmpty': '没有可用模型，请手动填写 provider/model',
-      'panel.reviewModels': '复核模型',
-      'panel.reviewModelsHint': 'provider/model，多个用逗号分隔；留空则不做交叉复核',
-      'panel.dpi': 'DPI',
-      'panel.concurrency': '并发',
-      'panel.retry': '重试',
-      'panel.browse': '浏览…',
-      'picker.title': '选择 PDF 文件',
-      'picker.loading': '正在读取目录…',
-      'picker.up': '上级目录',
-      'picker.empty': '这个目录里没有子目录或 PDF',
-      'picker.cancel': '取消',
-      'picker.unavailable': '当前环境无法打开文件选择器，请手动输入绝对路径',
-      'picker.notPdf': '只能选择 .pdf 文件',
-      'status.idle': '等待中',
-      'status.queued': '排队中',
-      'status.rendering': '渲染页面',
-      'status.transcribing': '转录中',
-      'status.reviewing': '交叉复核',
-      'status.assembling': '组装 EPUB',
-      'status.done': '已完成',
-      'status.failed': '失败',
-      'status.degraded': '复核存疑',
-      'status.cached': '缓存命中',
-      'progress.page': '正在处理第 {page} / {total} 页',
-      'report.title': '转换报告',
-      'report.pages': '页数',
-      'report.chapters': '章节数',
-      'report.blocks': '文本块',
-      'report.tokens': 'Token 用量',
-      'report.duration': '耗时',
-      'report.reviewed': '已复核页',
-      'report.degraded': '存疑页',
+      'reader.retry': '重试',
       'reader.toc': '目录',
       'reader.prev': '上一章',
       'reader.next': '下一章',
-      'reader.show': '展开阅读区',
-      'reader.hide': '收起阅读区',
       'reader.loading': '正在加载书籍…',
-      'reader.empty': '转换完成后，可在这里直接阅读成书',
+      'reader.empty': '这本书里没有可显示的章节',
       'reader.missingPath': '转换结果里没有书籍路径，无法加载正文',
-      'error.noImageModel': '主模型不支持图片输入，请改用支持视觉的模型',
-      'error.pdfNotFound': '找不到 PDF 文件，请检查输入路径',
-      'error.noChapters': '没有生成任何章节：所有文本块都被判定为页眉页脚',
       'error.unknown': '未知错误',
     })
 
@@ -2761,62 +1880,13 @@ loader.load({
      * `locale/en-US.json` with the same keys in the same order.
      */
     const DICT_EN: Readonly<Record<string, string>> = Object.freeze({
-      'panel.title': 'PDF to EPUB',
-      'panel.subtitle': 'Page-by-page transcription with cross-review of weak pages, then a reflowable EPUB 3',
-      'panel.inputPath': 'Input PDF path',
-      'panel.start': 'Start conversion',
-      'panel.cancel': 'Cancel',
-      'panel.rerun': 'Convert again',
-      'panel.advanced': 'Advanced',
-      'panel.model': 'Model',
-      'panel.modelHint': 'Leave empty to use the default model from the plugin configuration',
-      'panel.modelCustom': 'Custom…',
-      'panel.modelFallback': 'The model catalog is unavailable; type provider/model',
-      'panel.modelLoading': 'Loading models…',
-      'panel.modelEmpty': 'No models available; type provider/model',
-      'panel.reviewModels': 'Review models',
-      'panel.reviewModelsHint': 'provider/model ids separated by commas; leave empty to skip cross-review',
-      'panel.dpi': 'DPI',
-      'panel.concurrency': 'Concurrency',
-      'panel.retry': 'Retry',
-      'panel.browse': 'Browse…',
-      'picker.title': 'Choose a PDF',
-      'picker.loading': 'Reading the folder…',
-      'picker.up': 'Parent folder',
-      'picker.empty': 'No subfolders or PDFs here',
-      'picker.cancel': 'Cancel',
-      'picker.unavailable': 'This environment cannot open a file chooser; type the absolute path instead',
-      'picker.notPdf': 'Only .pdf files can be chosen',
-      'status.idle': 'Idle',
-      'status.queued': 'Queued',
-      'status.rendering': 'Rendering page',
-      'status.transcribing': 'Transcribing',
-      'status.reviewing': 'Cross-reviewing',
-      'status.assembling': 'Assembling EPUB',
-      'status.done': 'Done',
-      'status.failed': 'Failed',
-      'status.degraded': 'Uncertain after review',
-      'status.cached': 'From cache',
-      'progress.page': 'Processing page {page} of {total}',
-      'report.title': 'Conversion report',
-      'report.pages': 'Pages',
-      'report.chapters': 'Chapters',
-      'report.blocks': 'Blocks',
-      'report.tokens': 'Tokens',
-      'report.duration': 'Duration',
-      'report.reviewed': 'Reviewed pages',
-      'report.degraded': 'Degraded pages',
+      'reader.retry': 'Retry',
       'reader.toc': 'Contents',
       'reader.prev': 'Previous chapter',
       'reader.next': 'Next chapter',
-      'reader.show': 'Show reader',
-      'reader.hide': 'Hide reader',
       'reader.loading': 'Loading the book…',
-      'reader.empty': 'Once the conversion finishes, the book can be read here',
+      'reader.empty': 'This book has no chapters to show',
       'reader.missingPath': 'The conversion result has no book path, so the text cannot be loaded',
-      'error.noImageModel': 'The primary model does not accept image input; choose a vision-capable model',
-      'error.pdfNotFound': 'PDF not found; check the input path',
-      'error.noChapters': 'No chapters were produced: every block was treated as page furniture',
       'error.unknown': 'Unknown error',
     })
 
@@ -2836,8 +1906,8 @@ loader.load({
      *
      * Swallowed on purpose: a registration failure inside `ctx.effect` is
      * rethrown by Cordis, which then disposes every effect `apply` registered —
-     * including the sidebar panel. Losing the preview is acceptable; losing the
-     * panel is not.
+     * including this reader. The preview is the only thing this bundle mounts, so
+     * a throw there would leave the plugin with nothing at all.
      *
      * @param message - what could not be done.
      * @param error - the thrown value.
@@ -2880,15 +1950,6 @@ loader.load({
       opacity: disabled === true ? 0.5 : 1,
     })
 
-    /** Filled variant. */
-    const primaryButtonStyle = (disabled: boolean): Record<string, string | number> => ({
-      ...buttonStyle(disabled),
-      border: '1px solid transparent',
-      background: 'var(--dsw-alias-button-primary-fill, var(--dsw-alias-state-business-primary, #247bbf))',
-      color: 'var(--dsw-alias-label-on-color, #ffffff)',
-      fontWeight: 500,
-      opacity: disabled === true ? 0.55 : 1,
-    })
 
     /** Text/ghost button look. */
     const ghostButtonStyle = (disabled: boolean): Record<string, string | number> => ({
@@ -2900,88 +1961,16 @@ loader.load({
       fontSize: 12,
     })
 
-    /** Text input look. */
-    const inputStyle: Record<string, string | number> = {
-      boxSizing: 'border-box',
-      flex: 1,
-      minWidth: 0,
-      padding: '7px 10px',
-      borderRadius: 7,
-      border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.14))',
-      background: 'var(--dsw-alias-bg-base, transparent)',
-      color: 'var(--dsw-alias-label-primary, inherit)',
-      font: 'inherit',
-      fontSize: 13,
-      lineHeight: 1.4,
-    }
 
-    /** One row of the in-app picker: full width, left aligned, name folded. */
-    const browserRowStyle: Record<string, string | number> = {
-      display: 'block',
-      width: '100%',
-      textAlign: 'left',
-      padding: '6px 8px',
-      borderRadius: 6,
-      border: '1px solid transparent',
-      background: 'transparent',
-      color: 'var(--dsw-alias-label-primary, inherit)',
-      font: 'inherit',
-      fontSize: 13,
-      lineHeight: 1.5,
-      cursor: 'pointer',
-      whiteSpace: 'nowrap',
-      overflow: 'hidden',
-      textOverflow: 'ellipsis',
-    }
 
-    /** Loading / empty / error copy inside the picker. */
-    const browserMessageStyle: Record<string, string | number> = {
-      padding: '14px 10px',
-      fontSize: 12,
-      color: 'var(--dsw-alias-label-tertiary, inherit)',
-    }
 
-    /**
-     * Sidebar entry glyph: red page, arrow, blue page — the package icon as
-     * inline SVG in `currentColor`, so it follows the sidebar theme. The list
-     * slot only ever passes `{ size, active }` (contract §8).
-     *
-     * @param props - sidebar icon props.
-     * @returns React element.
-     */
-    function PanelIcon(props?: { size?: unknown; active?: unknown }): React.ReactElement {
-      const size = numberOrNull(props?.size) ?? 20
-      const active = props?.active === true
-      return h(
-        'svg',
-        {
-          width: size,
-          height: size,
-          viewBox: '0 0 24 24',
-          'aria-hidden': 'true',
-          focusable: 'false',
-          style: { display: 'block', color: 'currentColor', opacity: active ? 1 : 0.7 },
-        },
-        h('rect', { key: 'page', x: 3, y: 5, width: 8, height: 14, rx: 1.2, fill: 'currentColor', opacity: 0.22 }),
-        h('rect', {
-          key: 'page-outline', x: 3, y: 5, width: 8, height: 14, rx: 1.2,
-          fill: 'none', stroke: 'currentColor', strokeWidth: 1.3,
-        }),
-        h('path', {
-          key: 'arrow',
-          d: 'M12.4 12h3.8m0 0-1.6-1.7m1.6 1.7-1.6 1.7',
-          fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
-        }),
-        h('rect', { key: 'book', x: 17.2, y: 5, width: 3.8, height: 14, rx: 1.2, fill: 'currentColor', opacity: 0.45 }),
-      )
-    }
 
     /**
      * Register one slot occupant and hand back the disposer `ctx.effect` wants.
      *
      * `slots.inject` defers the registration until the slot exists (the shipped
      * pattern); it is used when present, with a direct registration otherwise so
-     * a Host whose slot service lacks that gate still mounts the panel.
+     * a Host whose slot service lacks that gate still mounts the reader.
      *
      * @param ctx - Cordis client context.
      * @param slotName - slot to occupy.
@@ -3002,9 +1991,8 @@ loader.load({
     /**
      * Localised text of a thrown error or a Host error payload.
      *
-     * Shared by the panel and the document preview so a failure reads the same
-     * in both: an error carrying a locale key first, then the Host error code
-     * (`error.<code>`), then the raw message.
+     * One label for every failure the preview shows: an error carrying a locale key
+     * first, then the Host error code (`error.<code>`), then the raw message.
      *
      * @param t - localised copy.
      * @returns label function.
@@ -3062,16 +2050,14 @@ loader.load({
     }
 
     /**
-     * The reading area both entries render: themed column, scoped book
+     * The reading area the `.epub` preview renders: themed column, scoped book
      * stylesheet, table of contents, chapter body and pager.
      *
-     * Hooks-free on purpose. The panel and the `.epub` preview own their chapter
-     * index, theme and effects (their slots hand them different hooks), so the
-     * shared piece is the markup plus the navigation contract: both call this
-     * function with the same model, which also keeps the panel's element tree
-     * flat. The only differences are the props themselves — `header`,
-     * `showRow`, `showPager`, `chapterFallback`, `tocCollapsed`, `cssText` — so
-     * the TOC, the chapter swap, the pager and the theme cannot drift apart.
+     * Hooks-free on purpose: the `.epub` preview owns its chapter index, theme and
+     * effects (its slot hands it different hooks), so what this renders is the
+     * markup plus the navigation contract, and the TOC, the chapter swap, the
+     * pager and the theme stay in one place. The props are `header`, `showRow`,
+     * `showPager`, `chapterFallback`, `tocCollapsed` and `cssText`.
      *
      * @param reader - reading-area model.
      * @returns React element.
@@ -3207,7 +2193,7 @@ loader.load({
     /**
      * A slot component that also carries the display name React devtools shows.
      *
-     * The slot renderer decides which props a component receives (the panel body
+     * (the `.epub` body gets the document-owner props), so the signature takes
      * gets none, the `.epub` body gets the document-owner props), so the shared
      * signature takes `never`: both a zero-argument component and a
      * props-taking one are assignable to it, and only the registration point
@@ -3218,1076 +2204,8 @@ loader.load({
       displayName?: string
     }
 
-    /** The picker state the panel renders from one listing (or its failure). */
-    interface BrowseState {
-      phase: 'loading' | 'ready' | 'error'
-      path: string
-      up: string
-      entries: PickerEntry[]
-      error: unknown
-    }
 
-    /** The slice of a React change event the text fields read. */
-    interface ValueChangeEvent {
-      target: { value: string }
-    }
 
-    /**
-     * Build the panel component bound to one translate function.
-     *
-     * A factory (rather than a prop) keeps the component identity stable for a
-     * plugin apply while `t` still follows the active locale, because the bound
-     * translate function reads the locale at call time.
-     *
-     * @param t - localised copy.
-     * @param ctx - Cordis client context (the browse flow reads `ctx.remote`).
-     * @returns the panel component.
-     */
-    function createPanel(t: Translate, ctx: ClientContext): NamedComponent {
-      /** Status text for a phase, falling back to the raw phase name. */
-      const phaseLabel = (phase: string): string => {
-        const key = PHASE_COPY[phase] ?? `status.${phase}`
-        const label = t(key)
-        return label === key ? phase : label
-      }
-
-      /** Localised text of a thrown error or a Host error payload. */
-      const errorLabel = createErrorLabel(t)
-
-      /**
-       * The PDF → EPUB panel: input form, progress, and the generated book.
-       * @returns React element.
-       */
-      function Pdf2EpubPanel(): React.ReactElement {
-        const [path, setPath] = React.useState<string>(() => retained.path)
-        const [advancedOpen, setAdvancedOpen] = React.useState<boolean>(false)
-        const [model, setModel] = React.useState<string>('')
-        // The 「复核模型」 field was removed from the panel, but the hook stays so
-        // every slot below keeps its index (the harness reads them by number).
-        // The value is the pipeline's own default: cross-review off.
-        const [reviewModels] = React.useState<string[]>(() => [])
-        const [dpi, setDpi] = React.useState<string>('')
-        const [concurrency, setConcurrency] = React.useState<string>('')
-        const [job, setJob] = React.useState<JobModel | null>(() => retained.job)
-        const [pollError, setPollError] = React.useState<string | null>(null)
-        const [pollNonce, setPollNonce] = React.useState<number>(0)
-        const [submitError, setSubmitError] = React.useState<LocalizedError | null>(null)
-        const [submitting, setSubmitting] = React.useState<boolean>(false)
-        const [book, setBook] = React.useState<BookModel | null>(() => retained.book)
-        const [bookPath, setBookPath] = React.useState<string>(() => retained.bookPath)
-        const [bookError, setBookError] = React.useState<LocalizedError | null>(() => retained.bookError)
-        const [bookLoading, setBookLoading] = React.useState<boolean>(false)
-        const [bookNonce, setBookNonce] = React.useState<number>(0)
-        const [activeChapter, setActiveChapter] = React.useState<number>(() => retained.activeChapter)
-        const [readerVisible, setReaderVisible] = React.useState<boolean>(() => retained.readerVisible)
-        const [theme, setTheme] = React.useState<ThemeTokens>(() => ({ bg: 'inherit', color: 'inherit' }))
-        const rootRef = React.useRef<HTMLElement | null>(null)
-        const contentRef = React.useRef<HTMLElement | null>(null)
-        const bookLoadRef = React.useRef<string>('')
-        // Browsing hooks stay below every pre-existing slot: the recorded
-        // useState/useRef order is the panel's public seam for the harness
-        // checks (path is slot 0, theme 18), so new hooks are only ever appended.
-        const pathInputRef = React.useRef<HTMLElement | null>(null)
-        const browseLoadRef = React.useRef<AbortController | null>(null)
-        const [browse, setBrowse] = React.useState<BrowseState | null>(null)
-        const [browseError, setBrowseError] = React.useState<LocalizedError | null>(null)
-        // Model-catalogue hooks are appended for the same reason: a new slot is
-        // only ever added after every existing one.
-        const [modelSource, setModelSource] = React.useState<string>('catalog')
-        const [modelCatalog, setModelCatalog] = React.useState<ModelCatalogView>(() => modelCatalogView ?? MODEL_CATALOG_LOADING)
-
-        // Keep the retained snapshot in sync so a panel switch loses nothing.
-        React.useEffect(() => {
-          retained.path = path
-          retained.job = job
-          retained.book = book
-          retained.bookPath = bookPath
-          retained.bookError = bookError
-          retained.activeChapter = activeChapter
-          retained.readerVisible = readerVisible
-        }, [path, job, book, bookPath, bookError, activeChapter, readerVisible])
-
-        // Theme aliases are probed once; the var() form keeps them live.
-        //
-        // The model catalogue rides on this mount-once effect instead of a
-        // seventh `useEffect`: `client-check.mjs` asserts the panel's effect
-        // count and the slot order behind it, and the catalogue is read once per
-        // mount anyway (the module-level cache dedupes a remount).
-        React.useEffect(() => {
-          setTheme(pickThemeTokens(rootRef.current))
-          let cancelled = false
-          void loadModelCatalog(ctx).then((view) => {
-            if (cancelled) return
-            setModelCatalog(view)
-            // The catalogue's own default is the dropdown's initial selection;
-            // a route the operator already typed or picked always wins.
-            if (view.defaultRoute !== '') {
-              setModel((current) => (current === '' ? view.defaultRoute : current))
-            }
-          })
-          return () => {
-            cancelled = true
-          }
-        }, [])
-
-        const phase = job === null ? 'idle' : job.phase
-        const jobId = job === null ? '' : job.jobId
-        const jobPhase = job === null ? '' : job.phase
-        const jobStartedAt = job !== null && typeof job.startedAt === 'number' ? job.startedAt : 0
-        const running = jobId !== '' && !TERMINAL_PHASES.has(phase)
-        const page = job === null ? 0 : job.page
-        const total = job === null ? 0 : job.total
-        const tokens = job === null ? 0 : job.tokens
-        const elapsed = job === null ? 0 : job.ms
-        const jobError = job === null ? null : job.error
-
-        // Progress polling: one interval per job, cleared on unmount or on the
-        // terminal snapshot. A failed request stops the loop and offers a retry.
-        React.useEffect(() => {
-          // A settled job normally ends the loop, except for the short window
-          // where `done` is visible before the Host stored the book path.
-          const awaitingBook = phase === 'done' && bookPath === '' && book === null
-          if (jobId === '' || (TERMINAL_PHASES.has(phase) && !awaitingBook)) return undefined
-          const controller = new AbortController()
-          let stopped = false
-          // The handle a timer callback returns is `number` in a browser and a
-          // `Timeout` object under Node's typings; it is only ever handed back
-          // to `clearInterval`, so it is held as an opaque value.
-          let timer: unknown = null
-          // `done` is observable a beat before the Host stores `bookJsonPath`
-          // (the pipeline's last event lands first), so a terminal snapshot
-          // without the path gets a few more reads before it is called missing.
-          let graceTicks = 0
-          const stop = (): void => {
-            if (timer !== null) {
-              clearInterval(timer as number)
-              timer = null
-            }
-          }
-          const tick = async (): Promise<void> => {
-            try {
-              const next = await fetchState(jobId, controller.signal, jobStartedAt)
-              if (stopped) return
-              setPollError(null)
-              setJob(next)
-              if (next.bookPath !== '') setBookPath(next.bookPath)
-              if (next.book !== null) setBook(next.book)
-              if (TERMINAL_PHASES.has(next.phase)) {
-                const noBook = next.book === null && next.bookPath === ''
-                if (next.phase === 'done' && noBook && graceTicks < 3) {
-                  graceTicks += 1
-                  return
-                }
-                stop()
-                if (noBook) {
-                  // Two different outcomes used to share one message: a `done`
-                  // job that forgot its book path, and a failed conversion that
-                  // never had one. Reporting "finished without a book path" for
-                  // a failure hid the reason the reader cares about.
-                  if (next.phase === 'failed') {
-                    const reason = next.error === null ? '' : errorLabel(next.error)
-                    setBookError(new Error(
-                      `${t('status.failed')}: ${reason === '' ? t('error.unknown') : reason}`,
-                    ))
-                  } else {
-                    setBookError(localError('reader.missingPath', 'conversion finished without a book path'))
-                  }
-                }
-              }
-            } catch (error) {
-              if (stopped || (error as { name?: string } | null)?.name === 'AbortError') return
-              stop()
-              const message = messageOf(error)
-              setPollError(message === '' ? t('error.unknown') : message)
-            }
-          }
-          timer = setInterval(() => { void tick() }, POLL_MS)
-          void tick()
-          return () => {
-            stopped = true
-            stop()
-            controller.abort()
-          }
-        }, [jobId, jobStartedAt, pollNonce])
-
-        // Book loading: only once the job is finished (the JSON does not exist
-        // before that), and skipped entirely when the retained snapshot already
-        // holds the parsed book.
-        React.useEffect(() => {
-          if (jobPhase !== 'done') return undefined
-          if (bookPath === '' || book !== null) return undefined
-          if (bookLoadRef.current === bookPath) return undefined
-          bookLoadRef.current = bookPath
-          const controller = new AbortController()
-          let cancelled = false
-          setBookLoading(true)
-          void fetchBook(bookPath, controller.signal)
-            .then(
-              (next) => {
-                if (cancelled) return
-                setBook(next)
-                setBookError(null)
-                setActiveChapter(0)
-              },
-              (error) => {
-                if (cancelled || error?.name === 'AbortError') return
-                if (error?.localeKey !== undefined) setBookError(error)
-                else {
-                  const message = messageOf(error)
-                  setBookError(new Error(message === '' ? t('error.unknown') : message))
-                }
-              },
-            )
-            .finally(() => {
-              if (cancelled) return
-              setBookLoading(false)
-              if (bookLoadRef.current === bookPath) bookLoadRef.current = ''
-            })
-          return () => {
-            cancelled = true
-            controller.abort()
-          }
-        }, [bookPath, book, bookNonce, jobPhase])
-
-        const chapters = book === null ? [] : book.chapters
-        const activeIndex = chapters.length === 0 ? 0 : Math.min(activeChapter, chapters.length - 1)
-        const chapter = chapters.length === 0 ? null : chapters[activeIndex]
-
-        /** Jump to one chapter, clamped to the list (shared by TOC and pager). */
-        const selectChapter = (index: number): void => {
-          if (chapters.length === 0) return
-          setActiveChapter((current) => {
-            const next = clampChapter(index, chapters.length)
-            return next === current ? current : next
-          })
-        }
-
-        /** Move the reading position, clamped to the chapter list. */
-        const move = (delta: number): void => {
-          if (chapters.length === 0) return
-          setActiveChapter((current) => {
-            const next = clampChapter(current + delta, chapters.length)
-            return next === current ? current : next
-          })
-        }
-
-        // Keyboard paging: ← / → while the reading area is open, and never while
-        // the reader is typing into a field. `chapterKeyDelta` is shared with
-        // the document preview so both entries page identically.
-        React.useEffect(() => {
-          if (readerVisible !== true || chapters.length === 0) return undefined
-          const onKeyDown = (event: KeyboardEvent): void => {
-            const delta = chapterKeyDelta(event)
-            if (delta === 0) return
-            event.preventDefault()
-            move(delta)
-          }
-          window.addEventListener('keydown', onKeyDown)
-          return () => window.removeEventListener('keydown', onKeyDown)
-        }, [readerVisible, chapters.length])
-
-        // A chapter swap starts at the top of the column.
-        React.useEffect(() => {
-          const node = contentRef.current
-          if (node !== null) node.scrollTop = 0
-        }, [activeIndex, book])
-
-        /** Start (or restart) a conversion with the current form values. */
-        const start = async (): Promise<void> => {
-          const input = path.trim()
-          if (input === '' || submitting) return
-          setSubmitting(true)
-          setSubmitError(null)
-          setPollError(null)
-          setBook(null)
-          setBookPath('')
-          setBookError(null)
-          setActiveChapter(0)
-          setJob(null)
-          try {
-            // `input` is the Host's field name (`src/host/server.js#parseSpec`);
-            // omitted optional keys fall back to the plugin configuration.
-            // `reviewModels` is deliberately absent: the panel no longer edits
-            // it, and the pipeline's own default is the empty array.
-            const payload: RunPayload = { input }
-            if (model.trim() !== '') payload.model = model.trim()
-            const dpiValue = parseInteger(dpi)
-            if (dpiValue !== undefined) payload.dpi = dpiValue
-            const concurrencyValue = parseInteger(concurrency)
-            if (concurrencyValue !== undefined) payload.concurrency = concurrencyValue
-            const accepted = await postRun(payload)
-            setJob({
-              jobId: accepted.jobId,
-              phase: 'queued',
-              page: 0,
-              total: 0,
-              tokens: 0,
-              ms: 0,
-              startedAt: accepted.startedAt,
-              error: null,
-              bookPath: '',
-              book: null,
-            })
-            setPollNonce(current => current + 1)
-          } catch (error) {
-            const message = messageOf(error)
-            setSubmitError(new Error(message === '' ? t('error.unknown') : message))
-          } finally {
-            setSubmitting(false)
-          }
-        }
-
-        /** Retry whatever request failed last. */
-        const retry = (): void => {
-          if (pollError !== null) {
-            setPollError(null)
-            setPollNonce(current => current + 1)
-            return
-          }
-          if (bookError !== null) {
-            setBookError(null)
-            // Without a path there is nothing to re-fetch: ask the Host again.
-            if (bookPath === '') setPollNonce(current => current + 1)
-            else setBookNonce(current => current + 1)
-            return
-          }
-          if (jobError !== null && !running) void start()
-        }
-
-        /* ------------------------------------------------- browsing for a PDF */
-
-        /** Put the caret back in the path field once a chooser closed. */
-        const focusPathInput = (): void => {
-          const node = pathInputRef.current
-          if (node === null || node === undefined) return
-          if (typeof node.focus !== 'function') return
-          try {
-            node.focus()
-          } catch {
-            // A detached node cannot take focus; the path is still correct.
-          }
-        }
-
-        /** Adopt one absolute path chosen by either flow. */
-        const applyChosenPath = (chosen: string): void => {
-          setPath(chosen)
-          setBrowseError(null)
-          focusPathInput()
-        }
-
-        /** Close the in-app picker, abandoning a listing still in flight. */
-        const closeBrowser = (): void => {
-          const controller = browseLoadRef.current
-          browseLoadRef.current = null
-          if (controller !== null && controller !== undefined && typeof controller.abort === 'function') controller.abort()
-          setBrowse(null)
-          focusPathInput()
-        }
-
-        /**
-         * Read one directory level into the picker.
-         *
-         * A path of `''` asks the Host for its home directory: the browse
-         * backend documents "absent lists the home directory", so an empty
-         * field still opens somewhere real instead of at a guessed location.
-         *
-         * @param target - absolute directory, or `''` for the host's home.
-         */
-        const loadDirectory = async (target: string): Promise<void> => {
-          const previous = browseLoadRef.current
-          browseLoadRef.current = null
-          if (previous !== null && previous !== undefined && typeof previous.abort === 'function') previous.abort()
-          const controller = typeof AbortController === 'function' ? new AbortController() : null
-          const signal = controller === null ? undefined : controller.signal
-          browseLoadRef.current = controller
-          setBrowse({ phase: 'loading', path: target, up: '', entries: [], error: null })
-          const picker = directoryPickerRemote(ctx)
-          if (picker === null) {
-            browseLoadRef.current = null
-            setBrowse({ phase: 'error', path: target, up: '', entries: [], error: new Error(t('picker.unavailable')) })
-            return
-          }
-          try {
-            const answer = target === '' ? picker.list(undefined, signal) : picker.list(target, signal)
-            const listing = remoteValue(await answer, t('picker.unavailable'))
-            if (browseLoadRef.current !== controller) return
-            const view = listingView(listing)
-            setBrowse({
-              phase: 'ready',
-              path: view.path === '' ? target : view.path,
-              up: view.up,
-              entries: view.entries,
-              error: null,
-            })
-          } catch (error) {
-            if (browseLoadRef.current !== controller) return
-            if (error !== null && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError') return
-            setBrowse({ phase: 'error', path: target, up: '', entries: [], error })
-          } finally {
-            if (browseLoadRef.current === controller) browseLoadRef.current = null
-          }
-        }
-
-        /**
-         * 「浏览…」: the platform's file chooser first, the in-app picker after.
-         *
-         * The Desktop chooser is preferred because it is the real OS "Open"
-         * dialog with a `.pdf` filter and it returns the absolute path directly.
-         * Everything else — a plain browser tab, a Host whose bridge cannot map
-         * the picked file — falls through to the in-app browser, which needs no
-         * Desktop at all.
-         */
-        const handleBrowse = async (): Promise<void> => {
-          setBrowseError(null)
-          const bridge = desktopPathBridge()
-          if (bridge !== null) {
-            const chooser = choosePdfWithDesktopBridge(bridge, rootRef.current)
-            if (chooser !== null) {
-              const outcome = await chooser
-              if (outcome !== null && outcome.ok === true) {
-                // The filter is a hint the dialog lets the operator override
-                // ("All files"), so the suffix is checked here as well.
-                if (!PDF_SUFFIX_RE.test(outcome.path)) {
-                  setBrowseError(new Error(t('picker.notPdf')))
-                  focusPathInput()
-                  return
-                }
-                applyChosenPath(outcome.path)
-                return
-              }
-              // A cancel is the operator's decision, never an error: the typed
-              // path stays exactly as it was and the caret comes back.
-              if (outcome !== null && outcome.ok === false && outcome.reason === 'cancelled') {
-                focusPathInput()
-                return
-              }
-            }
-          }
-          if (directoryPickerRemote(ctx) === null) {
-            setBrowseError(new Error(t('picker.unavailable')))
-            return
-          }
-          await loadDirectory(startDirectoryOf(path))
-        }
-
-        const retryLabel = t('panel.retry')
-        const startDisabled = path.trim() === '' || submitting || running
-        const startLabel = job !== null && !running ? 'panel.rerun' : 'panel.start'
-        const progressPercent = total > 0
-          ? Math.min(100, Math.max(0, (page / total) * 100))
-          : (phase === 'done' ? 100 : 0)
-        const showStatus = job !== null || submitError !== null || pollError !== null
-        const showReader = book !== null || bookLoading || bookError !== null
-        const readerTitle = book !== null && book.title !== '' ? book.title : t('reader.toc')
-
-        /** One labelled form field. */
-        const field = (labelText: string, control: unknown): React.ReactElement => h(
-          'label',
-          { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
-          h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary, inherit)' } }, labelText),
-          control,
-        )
-
-        /** One text input of the advanced block. */
-        const advancedField = (labelText: string, value: string, onChange: (next: string) => void, hint: string): React.ReactElement => field(
-          labelText,
-          h('input', {
-            type: 'text',
-            value,
-            placeholder: hint,
-            spellCheck: false,
-            autoComplete: 'off',
-            onChange: (event: ValueChangeEvent) => onChange(event.target.value),
-            style: { ...inputStyle, flex: 'initial', width: '100%' },
-          }),
-        )
-
-        /**
-         * The 「模型」 control of the advanced block.
-         *
-         * A `<select>` built from `session.modelCatalog()` whenever that list can
-         * be read, and the original text input whenever it cannot. The catalogue
-         * only holds routes that are routable *right now* (no credentials means
-         * no group at all), so it is never a closed list: 「自定义…」 — and any
-         * value the catalogue does not know — falls back to free text, which is
-         * what the Host's `model` field tolerates.
-         *
-         * `model` stays the single source of truth: whichever control was
-         * touched last owns it, and `modelSource` only records which one that
-         * was, so the dropdown and the text box can never disagree.
-         *
-         * @returns React element.
-         */
-        const modelField = (): React.ReactElement => {
-          const ready = modelCatalog.phase === 'ready' && modelCatalog.groups.length > 0
-          const routes = new Set<string>()
-          if (ready) {
-            for (const group of modelCatalog.groups) {
-              for (const entry of group.models) routes.add(entry.route)
-            }
-          }
-          // A value the catalogue does not list (typed by hand, or restored from
-          // a stale selection) lands on 「自定义…」 rather than on a `select` that
-          // has no matching option.
-          const customActive = ready && (modelSource === 'custom' || (model !== '' && !routes.has(model)))
-          // Why the catalogue is unavailable is worth a line: free text is the
-          // only other control there, and a bare "unavailable" cannot be acted
-          // on. The reason is clipped, because a Host may refuse with a sentence.
-          const reason = typeof modelCatalog.reason === 'string' ? modelCatalog.reason.trim() : ''
-          const detail = reason === '' ? '' : ` — ${reason.length > 160 ? `${reason.slice(0, 157)}…` : reason}`
-          const note = ready
-            ? ''
-            : modelCatalog.phase === 'loading'
-              ? t('panel.modelLoading')
-              : modelCatalog.phase === 'empty'
-                ? t('panel.modelEmpty')
-                : `${t('panel.modelFallback')}${detail}`
-
-          /** Free-text route input: the fallback, and the 「自定义…」 editor. */
-          const routeInput = (): React.ReactElement => h('input', {
-            key: 'route',
-            type: 'text',
-            value: model,
-            placeholder: t('panel.modelHint'),
-            spellCheck: false,
-            autoComplete: 'off',
-            'aria-label': t('panel.model'),
-            onChange: (event: ValueChangeEvent) => {
-              // Typing always wins: this control now owns the value.
-              setModelSource('custom')
-              setModel(event.target.value)
-            },
-            style: { ...inputStyle, flex: 'initial', width: '100%' },
-          })
-
-          const control = ready
-            ? h(
-              'select',
-              {
-                key: 'select',
-                value: customActive ? CUSTOM_MODEL_OPTION : model,
-                'aria-label': t('panel.model'),
-                onChange: (event: ValueChangeEvent) => {
-                  const value = String(event.target.value)
-                  if (value === CUSTOM_MODEL_OPTION) {
-                    // Keep the current text so it stays editable.
-                    setModelSource('custom')
-                    return
-                  }
-                  setModelSource('catalog')
-                  setModel(value)
-                },
-                style: { ...inputStyle, flex: 'initial', width: '100%' },
-              },
-              // Empty value: no per-call model, i.e. the plugin configuration.
-              h('option', { key: 'catalog-default', value: '' }, t('panel.modelHint')),
-              modelCatalog.groups.map(group => h(
-                'optgroup',
-                { key: group.id, label: group.name },
-                group.models.map(entry => h(
-                  'option',
-                  {
-                    key: entry.route,
-                    value: entry.route,
-                    title: entry.description === '' ? undefined : entry.description,
-                  },
-                  entry.label,
-                )),
-              )),
-              h('option', { key: 'catalog-custom', value: CUSTOM_MODEL_OPTION }, t('panel.modelCustom')),
-            )
-            : routeInput()
-
-          const children: React.ReactNode[] = [
-            h('span', {
-              key: 'label',
-              style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary, inherit)' },
-            }, t('panel.model')),
-            control,
-          ]
-          if (ready && customActive) children.push(routeInput())
-          if (note !== '') {
-            children.push(h('span', {
-              key: 'note',
-              style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary, inherit)' },
-            }, note))
-          }
-          return h(
-            'label',
-            { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
-            children,
-          )
-        }
-
-        /**
-         * The in-app picker overlay, or `null` while it is closed.
-         *
-         * Built from `browse` alone, so the loading, error, empty and ready
-         * states are one render path. Rows are `button`s: a directory row
-         * descends, a `.pdf` row picks the file and closes the overlay.
-         *
-         * @returns React element, or `null` when closed.
-         */
-        const browseOverlay = (): React.ReactElement | null => {
-          if (browse === null) return null
-          const rows: React.ReactElement[] = []
-          if (typeof browse.up === 'string' && browse.up !== '') {
-            const upTarget = browse.up
-            rows.push(h(
-              'button',
-              {
-                key: 'up',
-                type: 'button',
-                onClick: () => { void loadDirectory(upTarget) },
-                style: { ...browserRowStyle, color: 'var(--dsw-alias-label-secondary, inherit)' },
-              },
-              `↑ ${t('picker.up')}`,
-            ))
-          }
-          for (const entry of browse.entries) {
-            rows.push(h(
-              'button',
-              {
-                key: entry.path,
-                type: 'button',
-                title: entry.path,
-                onClick: () => {
-                  // A picked file ends the whole flow: close first (which also
-                  // returns focus), then adopt the path.
-                  if (entry.isFile) {
-                    closeBrowser()
-                    applyChosenPath(entry.path)
-                    return
-                  }
-                  void loadDirectory(entry.path)
-                },
-                style: browserRowStyle,
-              },
-              // A trailing separator reads as "this is a folder" without an icon.
-              entry.isFile ? entry.name : `${entry.name}/`,
-            ))
-          }
-          const body: React.ReactNode = browse.phase === 'loading'
-            ? h('div', { style: browserMessageStyle }, t('picker.loading'))
-            : browse.phase === 'error'
-              ? h('div', { style: { ...browserMessageStyle, color: 'var(--dsw-alias-state-error-primary, #c0392b)' } }, messageOf(browse.error))
-              : rows.length === 0
-                ? h('div', { style: browserMessageStyle }, t('picker.empty'))
-                : rows
-          return h(
-            'div',
-            {
-              style: {
-                position: 'absolute',
-                inset: 0,
-                zIndex: 20,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                padding: 16,
-                background: 'var(--dsw-alias-bg-mask, rgba(0, 0, 0, 0.32))',
-              },
-            },
-            h(
-              'div',
-              {
-                role: 'dialog',
-                'aria-modal': true,
-                'aria-label': t('picker.title'),
-                style: {
-                  display: 'flex',
-                  flexDirection: 'column',
-                  width: '100%',
-                  maxWidth: 520,
-                  maxHeight: '100%',
-                  borderRadius: 10,
-                  border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12))',
-                  background: 'var(--dsw-alias-bg-base, inherit)',
-                  boxShadow: '0 12px 40px rgba(0, 0, 0, 0.24)',
-                  overflow: 'hidden',
-                },
-              },
-              h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '10px 12px',
-                    borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08))',
-                  },
-                },
-                h('div', { style: { flex: 1, minWidth: 0, fontSize: 13, fontWeight: 600 } }, t('picker.title')),
-                h('button', { type: 'button', onClick: closeBrowser, style: ghostButtonStyle(false) }, t('picker.cancel')),
-              ),
-              h(
-                'div',
-                {
-                  title: browse.path,
-                  style: {
-                    padding: '6px 12px',
-                    fontSize: 11,
-                    color: 'var(--dsw-alias-label-tertiary, inherit)',
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  },
-                },
-                browse.path === '' ? '~' : browse.path,
-              ),
-              h(
-                'div',
-                { style: { flex: '1 1 auto', minHeight: 96, overflowY: 'auto', padding: '2px 6px 10px' } },
-                body,
-              ),
-            ),
-          )
-        }
-
-        return h(
-          'div',
-          {
-            ref: rootRef,
-            style: {
-              display: 'flex',
-              flexDirection: 'column',
-              width: '100%',
-              height: '100%',
-              minHeight: 0,
-              overflow: 'hidden',
-              // The in-app picker is absolutely positioned inside this box, so
-              // it can never escape the panel or need a document-level portal.
-              position: 'relative',
-              color: 'var(--dsw-alias-label-primary, inherit)',
-              background: 'var(--dsw-alias-bg-base, inherit)',
-              fontSize: 14,
-              lineHeight: 1.6,
-            },
-          },
-
-          /* ---- header ------------------------------------------------- */
-          h(
-            'div',
-            { style: { flex: '0 0 auto', padding: '18px 20px 10px' } },
-            h('div', { style: { fontSize: 16, fontWeight: 600 } }, t('panel.title')),
-            h(
-              'div',
-              { style: { marginTop: 2, fontSize: 12, color: 'var(--dsw-alias-label-secondary, inherit)' } },
-              t('panel.subtitle'),
-            ),
-          ),
-
-          /* ---- A. form ------------------------------------------------ */
-          h(
-            'div',
-            { style: { flex: '0 0 auto', padding: '0 20px 12px' } },
-            h(
-              'div',
-              { style: { display: 'flex', gap: 8, alignItems: 'center' } },
-              h('input', {
-                type: 'text',
-                ref: pathInputRef,
-                value: path,
-                placeholder: t('panel.inputPath'),
-                spellCheck: false,
-                autoComplete: 'off',
-                'aria-label': t('panel.inputPath'),
-                onChange: (event: ValueChangeEvent) => setPath(event.target.value),
-                onKeyDown: (event: KeyboardEvent) => {
-                  if (event.key === 'Enter' && !startDisabled) {
-                    event.preventDefault()
-                    void start()
-                  }
-                },
-                style: inputStyle,
-              }),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  // Never disabled: picking the first file is exactly when the
-                  // field is still empty.
-                  onClick: () => { void handleBrowse() },
-                  title: t('panel.browse'),
-                  'aria-label': t('panel.browse'),
-                  style: { ...buttonStyle(false), flex: '0 0 auto' },
-                },
-                t('panel.browse'),
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => { void start() },
-                  disabled: startDisabled,
-                  style: primaryButtonStyle(startDisabled),
-                },
-                t(startLabel),
-              ),
-            ),
-            browseError === null
-              ? null
-              : h(
-                'div',
-                {
-                  role: 'alert',
-                  style: { marginTop: 6, fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #c0392b)' },
-                },
-                messageOf(browseError),
-              ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setAdvancedOpen(open => !open),
-                'aria-expanded': advancedOpen,
-                style: { ...ghostButtonStyle(false), marginTop: 8 },
-              },
-              `${advancedOpen ? '▾' : '▸'} ${t('panel.advanced')}`,
-            ),
-            advancedOpen
-              ? h(
-                'div',
-                { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10, marginTop: 8 } },
-                modelField(),
-                advancedField(t('panel.dpi'), dpi, setDpi, '150'),
-                advancedField(t('panel.concurrency'), concurrency, setConcurrency, '4'),
-              )
-              : null,
-          ),
-
-          /* ---- B. status ---------------------------------------------- */
-          showStatus
-            ? h(
-              'div',
-              { style: { flex: '0 0 auto', padding: '0 20px 12px' } },
-              h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    gap: 10,
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1))',
-                    background: 'var(--dsw-alias-bg-layer-2, transparent)',
-                    fontSize: 12,
-                    color: 'var(--dsw-alias-label-secondary, inherit)',
-                  },
-                },
-                h(
-                  'span',
-                  {
-                    style: {
-                      padding: '1px 8px',
-                      borderRadius: 999,
-                      fontSize: 12,
-                      fontWeight: 500,
-                      color: phase === 'failed'
-                        ? 'var(--dsw-alias-state-error-primary, #c0392b)'
-                        : 'var(--dsw-alias-label-primary, inherit)',
-                      background: phase === 'failed'
-                        ? 'var(--dsw-alias-interactive-bg-hover-danger, rgba(192, 57, 43, 0.12))'
-                        : 'var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.06))',
-                    },
-                  },
-                  phaseLabel(phase),
-                ),
-                total > 0 ? h('span', null, t('progress.page', { page, total })) : null,
-                h('span', null, `${t('report.tokens')} ${formatTokens(tokens)}`),
-                h('span', null, `${t('report.duration')} ${formatDuration(elapsed)}`),
-              ),
-              total > 0
-                ? h(
-                  'div',
-                  {
-                    style: {
-                      marginTop: 8,
-                      height: 4,
-                      borderRadius: 999,
-                      overflow: 'hidden',
-                      background: 'var(--dsw-alias-bg-skeleton, rgba(0, 0, 0, 0.06))',
-                    },
-                  },
-                  h('div', {
-                    style: {
-                      width: `${progressPercent}%`,
-                      height: '100%',
-                      borderRadius: 999,
-                      background: 'var(--dsw-alias-state-business-primary, #247bbf)',
-                      transition: 'width 200ms ease',
-                    },
-                  }),
-                )
-                : null,
-              submitError !== null
-                ? h(
-                  'div',
-                  { style: { marginTop: 8, fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #c0392b)' } },
-                  h('span', null, messageOf(submitError)),
-                  h(
-                    'button',
-                    { type: 'button', onClick: () => { void start() }, disabled: startDisabled, style: { ...ghostButtonStyle(startDisabled), marginLeft: 8 } },
-                    retryLabel,
-                  ),
-                )
-                : null,
-              pollError !== null
-                ? h(
-                  'div',
-                  { style: { marginTop: 8, fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #c0392b)' } },
-                  h('span', null, pollError),
-                  h('button', { type: 'button', onClick: retry, style: { ...ghostButtonStyle(false), marginLeft: 8 } }, retryLabel),
-                )
-                : null,
-              jobError !== null
-                ? h(
-                  'div',
-                  { style: { marginTop: 8, fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #c0392b)' } },
-                  h('span', null, errorLabel(jobError)),
-                  !running
-                    ? h(
-                      'button',
-                      { type: 'button', onClick: retry, disabled: startDisabled, style: { ...ghostButtonStyle(startDisabled), marginLeft: 8 } },
-                      retryLabel,
-                    )
-                    : null,
-                )
-                : null,
-            )
-            : null,
-
-          /* ---- C. reading area ---------------------------------------- */
-          // One shared reader for both entry points. The panel only supplies its
-          // own header, the pager visibility, and the loading/error body; the
-          // TOC, the chapter swap and the theme come from `BookReader`.
-          BookReader({
-            theme,
-            chapters,
-            activeIndex,
-            onSelect: selectChapter,
-            chapter,
-            contentRef,
-            header: showReader
-              ? h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    flex: '0 0 auto',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    padding: '8px 12px',
-                    borderBottom: readerVisible
-                      ? '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1))'
-                      : 'none',
-                  },
-                },
-                h(
-                  'div',
-                  { style: { display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 } },
-                  h(
-                    'span',
-                    {
-                      style: {
-                        fontSize: 13,
-                        fontWeight: 600,
-                        color: 'var(--dsw-alias-label-primary, inherit)',
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                      },
-                    },
-                    readerTitle,
-                  ),
-                  chapters.length > 0
-                    ? h(
-                      'span',
-                      { style: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary, inherit)' } },
-                      `${activeIndex + 1} / ${chapters.length}`,
-                    )
-                    : null,
-                ),
-                h(
-                  'button',
-                  { type: 'button', onClick: () => setReaderVisible(visible => !visible), style: ghostButtonStyle(false) },
-                  t(readerVisible ? 'reader.hide' : 'reader.show'),
-                ),
-              )
-              : h(
-                'div',
-                { style: { flex: '1 1 auto', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 } },
-                h('span', { style: { fontSize: 13, color: 'var(--dsw-alias-label-tertiary, inherit)' } }, t('reader.empty')),
-              ),
-            showRow: showReader && readerVisible,
-            showPager: showReader && readerVisible && chapters.length > 0,
-            tocItems: chapters.map((entry, index) => ({ key: `${entry.id}:${index}`, title: entry.title, index, level: 1 })),
-            tocLabel: t('reader.toc'),
-            prevLabel: t('reader.prev'),
-            nextLabel: t('reader.next'),
-            articleLang: book !== null && book.language !== '' ? book.language : undefined,
-            chapterFallback: h(
-              'div',
-              {
-                style: {
-                  padding: 18,
-                  fontSize: 13,
-                  color: bookError !== null
-                    ? 'var(--dsw-alias-state-error-primary, #c0392b)'
-                    : 'var(--dsw-alias-label-tertiary, inherit)',
-                },
-              },
-              bookLoading
-                ? t('reader.loading')
-                : bookError !== null
-                  ? errorLabel(bookError)
-                  : t('reader.empty'),
-              bookError !== null && !bookLoading
-                // A refusal the same request cannot change (400/403/404/413/415)
-                // gets no retry button: it would fail identically forever and
-                // hides that the Host already explained what is wrong.
-                ? (isPermanentFailure(bookError)
-                  ? null
-                  : h(
-                    'button',
-                    { type: 'button', onClick: retry, style: { ...ghostButtonStyle(false), marginLeft: 8 } },
-                    retryLabel,
-                  ))
-                : null,
-            ),
-          }),
-
-          /* ---- D. in-app file picker ----------------------------------- */
-          // Absolutely positioned inside the panel root: no portal, no
-          // document-level node, so the picker dies with the panel.
-          browseOverlay(),
-        )
-      }
-
-      // The function itself is what the slot registers; the display name is a
-      // devtools annotation, so it is attached through the callable shape.
-      ;(Pdf2EpubPanel as NamedComponent).displayName = 'Pdf2EpubPanel'
-      return Pdf2EpubPanel
-    }
-
-    /**
-     * Build the `.epub` document-preview body bound to one translate function.
-     *
-     * The body is mounted in the keyed slot `sidebar.right.tab.document` under
-     * `EPUB_PREVIEW_ID`, so the owner hands it `DocumentBodyOwner` props and a
-     * `{ kind: 'renderer' }` content handle. It fetches the unpacked book itself
-     * (that is what `loading: 'renderer'` means) and then drives the handshake:
-     * `content.loaded(...)` on success, `content.failed()` on failure, and
-     * `content.reload()` from the error state. The reading area is the very same
-     * `BookReader` the panel renders.
-     *
-     * @param t - localised copy.
-     * @returns the preview body component.
-     */
     function createPreview(t: Translate): NamedComponent {
       const errorLabel = createErrorLabel(t)
 
@@ -4429,7 +2347,7 @@ loader.load({
           })
         }
 
-        // ← / → page the preview exactly like the panel does.
+        // ← / → page the book, unless something already handled the key.
         React.useEffect(() => {
           if (chapters.length === 0) return undefined
           const onKeyDown = (event: KeyboardEvent): void => {
@@ -4602,7 +2520,7 @@ loader.load({
               ? h(
                 'button',
                 { type: 'button', onClick: reload, style: { ...ghostButtonStyle(false), marginLeft: 8 } },
-                t('panel.retry'),
+                t('reader.retry'),
               )
               : null,
           )
@@ -4652,11 +2570,11 @@ loader.load({
 
     /**
      * Plugin body: registers the `pdf2epub` dictionaries, wires the translator,
-     * then registers the sidebar entry and the main panel under the same id
-     * (contract §8 hard constraint), plus the `.epub` document preview when the
-     * document-preview service is present.
+     * then registers the `.epub` document preview when the document-preview
+     * service is present. The sidebar panel is retired, so no slot is keyed by
+     * a panel id any more.
      *
-     * Dictionaries go first: the registry is read at render time, so a panel
+     * Dictionaries go first: the registry is read at render time, so a reader
      * that mounted before `locale.register` would only know keys.
      *
      * @param ctx - Cordis client context carrying `slots` and `locale`.
@@ -4683,7 +2601,7 @@ loader.load({
           // A second `apply` on one page (HMR, a duplicated loader entry) meets
           // the single-occupant rule. The dictionaries are identical every
           // time, so the first registration already holds the copy; losing the
-          // whole panel over it is not acceptable.
+        // whole plugin over it is not acceptable.
           if (!isDuplicateLocaleError(error)) throw error
           if (!warnedDuplicateLocale) {
             warnedDuplicateLocale = true
@@ -4696,7 +2614,7 @@ loader.load({
       }
 
       // The service is declared in `inject`, so it is present; the guard only
-      // keeps the panel readable if a build ever ships a locale service without
+      // keeps the reader readable if a build ever ships a locale service without
       // the namespace binder.
       const bound: Translate | null = locale !== undefined && locale !== null && typeof locale.bind === 'function'
         ? locale.bind(LOCALE_NS)
@@ -4707,7 +2625,7 @@ loader.load({
        *
        * The registry answers first. A key no dictionary resolves comes back
        * unchanged — the contract's own signal for a miss — so it degrades to
-       * the inlined Chinese dictionary instead of printing `panel.title` to
+     * the inlined Chinese dictionary instead of printing a bare key to
        * the reader.
        *
        * @param key - key of this file's dictionaries.
@@ -4721,32 +2639,19 @@ loader.load({
         return fallback === undefined ? key : fillParams(fallback, params)
       }
 
-      const Panel = createPanel(t, ctx)
-
-      // `main` first: clicking the sidebar entry runs `layout.selectPanel(id)`,
-      // which throws while no main entry carries that key.
-      ctx.effect(() => registerSlot(ctx, 'main', { key: PANEL_ID, locale: LOCALE_NS }, Panel), 'pdf2epub: main panel')
-      ctx.effect(
-        () => registerSlot(
-          ctx,
-          'sidebar.panellist',
-          { id: PANEL_ID, order: 20, locale: LOCALE_NS, label: () => t('panel.title') },
-          PanelIcon,
-        ),
-        'pdf2epub: sidebar entry',
-      )
-
       // ---- `.epub` document preview (contract block at the top of this file).
       //
-      // Two independent fences, on purpose. Cordis rolls back every effect
-      // `apply` already registered when `apply` throws (`fiber.ts:527-543`), so
-      // the sidebar panel registered just above would disappear with it — the
-      // review measured exactly that (`probe-cordis` §F:
-      // `["panel effect registered","panel effect DISPOSED"]`, after
-      // `ctx.documentPreviews` threw `cannot get property … without inject`).
-      // The outer fence catches the probe itself, the inner one catches each
-      // registration, and neither rethrows: a broken preview costs the preview,
-      // never the panel.
+      // This is the only registration this plugin still makes. The panel that
+      // used to be registered here (`main` + `sidebar.panellist`, both keyed by
+      // the retired `PANEL_ID`) is gone: conversion runs through the `pdf2epub`
+      // agent tool and the `pdf2epub` skill, not through a click.
+      //
+      // The preview keeps its two independent fences, on purpose: Cordis rolls
+      // back every effect `apply` already registered when `apply` throws
+      // (`fiber.ts:527-543`), and a throw from `ctx.documentPreviews` must not
+      // take the reader with it. The outer fence catches the probe itself, the
+      // inner one catches each registration, and neither rethrows: a broken
+      // preview costs the preview and nothing else.
       try {
         const previews = clientService(ctx, 'documentPreviews') as DocumentPreviewService | undefined
         if (previews !== undefined && typeof previews === 'object' && typeof previews.register === 'function') {
@@ -4783,7 +2688,7 @@ loader.load({
               // meets the registry's single-occupant rule. The first
               // registration still owns `.epub`.
               warnPreviewOnce(
-                'dsh-pdf2epub: the ".epub" document preview could not be registered; keeping the panel and any existing registration.',
+                'dsh-pdf2epub: the ".epub" document preview could not be registered; any existing registration is kept.',
                 error,
               )
               return () => {}
@@ -4794,7 +2699,7 @@ loader.load({
               return registerSlot(ctx, 'sidebar.right.tab.document', { key: EPUB_PREVIEW_ID, locale: LOCALE_NS }, Preview)
             } catch (error) {
               warnPreviewOnce(
-                'dsh-pdf2epub: the ".epub" reading body could not be registered; keeping the panel.',
+                'dsh-pdf2epub: the ".epub" reading body could not be registered.',
                 error,
               )
               return () => {}
@@ -4803,7 +2708,7 @@ loader.load({
         }
       } catch (error) {
         warnPreviewOnce(
-          'dsh-pdf2epub: the document-preview service could not be used; keeping the panel.',
+          'dsh-pdf2epub: the document-preview service could not be used.',
           error,
         )
       }
@@ -4813,7 +2718,7 @@ loader.load({
       name: 'pdf2epub-ui',
       // `documentPreviews` is probed at apply time rather than declared here: the
       // registration is optional, and declaring a service that an install does
-      // not serve would keep the whole plugin (panel included) from starting.
+    // not serve would keep the whole plugin from starting.
       inject: ['slots', 'locale'],
       apply,
     }

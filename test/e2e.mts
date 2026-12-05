@@ -506,13 +506,15 @@ let pipeline = null
  *   with a page footnote plus the folio this book prints in the margin;
  *   `blocksByPage` answers exactly page `N` with `blocksByPage[N]`, which is what
  *   the reading-quality scenarios need (an exact page 73 and page 216, a contents
- *   page, a page carrying a folio both inline and as a block).
+ *   page, a page carrying a folio both inline and as a block);
+ *   `failTextOnly` fails every text-only turn (a request carrying no image),
+ *   which is how the text-layer fallback proves the cheap path cannot cost a page.
  * @returns {object} a Host context plus `__stats` counters (`pages` is the
  *   1-based page number of every call, in call order; `streamRequests` is the
  *   shape of every `stream` request, in call order).
  */
 function createFakeHost(options: any = {}) {
-  const stats = { calls: 0, inputTokens: 0, outputTokens: 0, imageSaves: 0, resolves: 0, routes: [], pages: [], streamRequests: [] }
+  const stats = { calls: 0, inputTokens: 0, outputTokens: 0, imageSaves: 0, resolves: 0, routes: [], pages: [], streamRequests: [], textOnlyCalls: 0 }
   const failing = new Set(Array.isArray(options.failPages) ? options.failPages : [])
 
   return {
@@ -547,13 +549,25 @@ function createFakeHost(options: any = {}) {
           maxTokens: request.maxTokens,
           reasoningEffort: request.reasoningEffort,
           sessionId: request.sessionId,
+          // Which branch of the pipeline produced this page: a text-layer page
+          // sends no image at all, and that is the whole point of the fast path.
+          hasImage: imagePart(request) !== null,
         })
+        if (imagePart(request) === null) stats.textOnlyCalls += 1
 
         // A failed call is `finish.reason.kind === 'error'`, with the failure at
         // `reason.failure` — exactly what the Host's stream contract delivers for
         // a 429 (`collectStream()` turns it into `error`). No text, no usage.
         if (failing.has(page)) {
           yield { kind: 'finish', reason: { kind: 'error', failure: { code: 429, message: `429 Too Many Requests (page ${page})` } } }
+          return
+        }
+
+        // (text-layer fallback) A route that cannot answer a text-only turn: the
+        // pipeline must notice the page came back with nothing usable and redo it
+        // from the image, so the cheap path can never cost a page.
+        if (options.failTextOnly === true && imagePart(request) === null) {
+          yield { kind: 'finish', reason: { kind: 'error', failure: { code: 529, message: `529 text-only turn refused (page ${page})` } } }
           return
         }
 
@@ -733,6 +747,23 @@ function pageNumberFrom(request) {
   return match === null ? 1 : Number(match[1])
 }
 
+/**
+ * The image content block one request carried, or null for a text-only turn.
+ *
+ * The pipeline sends exactly one of the two shapes per page: a rendered page
+ * image, or - when the PDF's own text layer can stand in for it - the page's
+ * text and no image at all. Scenarios that care which happened read this.
+ *
+ * @param {object} request - the `llm.stream` request.
+ * @returns {object|null} the image part, or null.
+ */
+function imagePart(request) {
+  const messages = Array.isArray(request?.messages) ? request.messages : []
+  const user = [...messages].reverse().find(message => message?.role === 'user')
+  const parts = Array.isArray(user?.content) ? user.content : []
+  return parts.find(part => part?.type === 'image') ?? null
+}
+
 /** Split a string into `count` non-empty chunks, preserving order. */
 function splitInto(text, count) {
   const size = Math.max(1, Math.ceil(text.length / count))
@@ -775,16 +806,19 @@ function pngSize(bytes) {
  * dependency-free, exactly like the smoke fixture it is modelled on.
  *
  * @param {string[][]} linesPerPage - text lines for each page, in order.
+ * @param {string} [fontName] - BaseFont the page is set in; the text-layer
+ *   scenarios need a face name mupdf will report back verbatim (`GlyphLessFont`
+ *   is what an OCR pass names its invisible layer).
  * @returns {Buffer} the PDF bytes.
  */
-function buildMultiPagePdf(linesPerPage) {
+function buildMultiPagePdf(linesPerPage, fontName = 'Helvetica') {
   const pdfString = (s) => `(${s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')})`
   // Object numbering: 1 catalog, 2 page tree, 3 font, then page/content pairs.
   const fontObject = 3
   const objects = new Map([
     [1, '<< /Type /Catalog /Pages 2 0 R >>'],
     [2, `<< /Type /Pages /Kids [${linesPerPage.map((_, index) => `${4 + index * 2} 0 R`).join(' ')}] /Count ${linesPerPage.length} >>`],
-    [fontObject, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [fontObject, `<< /Type /Font /Subtype /Type1 /BaseFont /${fontName} /Encoding /WinAnsiEncoding >>`],
   ])
   linesPerPage.forEach((lines, index) => {
     const pageObject = 4 + index * 2
@@ -1265,15 +1299,120 @@ async function scenarioHappyPath() {
     detail: `report.tokens.input = ${report.tokens.input}，但宿主实际计费 inputTokens = ${host.__stats.inputTokens}`,
     cause: LEDGER_CAUSE,
   })
-  expectTrue('report.stats.pagesFromTextLayer >= 1（该 PDF 有真实文本层）', report.stats.pagesFromTextLayer >= 1, {
+  expectTrue('report.stats.pagesFromTextLayer >= 1（该 PDF 有可信文本层）', report.stats.pagesFromTextLayer >= 1, {
     detail: `pagesFromTextLayer = ${report.stats.pagesFromTextLayer}`,
     cause: HASTEXT_CAUSE,
   })
-  expect('report.pages[0].source 为 vlm+text-layer', report.pages[0].source, 'vlm+text-layer', { cause: HASTEXT_CAUSE })
+  expect('report.pages[0].source 为 text-layer', report.pages[0].source, 'text-layer', { cause: HASTEXT_CAUSE })
+  expect('文本层转写不渲染、不把页图交给宿主', host.__stats.imageSaves, 0, { cause: HASTEXT_CAUSE })
+  expect('该页报告的图片大小是 null', report.pages[0].image, null, { cause: HASTEXT_CAUSE })
   expect('主模型只调用 1 次（无复核）', host.__stats.calls, 1)
-  expect('页图以 PNG 交给宿主 1 次', host.__stats.imageSaves, 1)
 
   return `epub ${names.length} entries | blocks ${report.stats.blocks} | dropped ${report.stats.blocksDropped} | host calls ${host.__stats.calls} | report tokens ${report.tokens.input}`
+}
+
+/**
+ * (bi) `textLayer:false` must force the image path.
+ *
+ * The switch is the escape hatch for a book whose text layer reads plausibly but
+ * is wrong - a bad OCR overlay no automatic check can see. It has to be a real
+ * override, not a hint: the very PDF scenario (a) reads from its layer must here
+ * be rendered and uploaded again.
+ */
+async function scenarioTextLayerForcedOff() {
+  const outDir = path.join(E2E_DIR, 'text-layer-off')
+  // First a normal run, so the page is cached as a text-layer page. The switch
+  // has to beat that cache entry, not only the code path.
+  const warmHost = createFakeHost()
+  const warm = await pipeline.runConversion({
+    host: warmHost,
+    spec: { input: LONG_PDF, outputDir: outDir },
+    config: { primaryModel: PRIMARY, reviewModels: [], dpi: 100, concurrency: 1 },
+  })
+  state.epubs.push(warm.epubPath)
+  expect('预热运行走文本层', warm.report.pages[0].source, 'text-layer')
+
+  const host = createFakeHost()
+  const run = await pipeline.runConversion({
+    host,
+    spec: { input: LONG_PDF, outputDir: outDir, textLayer: false },
+    config: { primaryModel: PRIMARY, reviewModels: [], dpi: 100, concurrency: 1 },
+  })
+  state.epubs.push(run.epubPath)
+
+  const page = run.report.pages[0]
+  expect('关闭后 source 回到 vlm+text-layer', page.source, 'vlm+text-layer')
+  expect('关闭后页图重新交给宿主 1 次', host.__stats.imageSaves, 1)
+  expect('关闭后没有文本层调用', host.__stats.textOnlyCalls, 0)
+  expectTrue('文本层缓存不会被复用（重新转录了）', host.__stats.calls >= 1,
+    { detail: `host calls = ${host.__stats.calls}` })
+  expectTrue('关闭后这一页仍有书稿', page.chars > 0, { detail: `chars = ${page.chars}` })
+
+  return `source=${page.source} | imageSaves=${host.__stats.imageSaves} | text-only calls=${host.__stats.textOnlyCalls} | calls=${host.__stats.calls}`
+}
+
+/**
+ * (bj) A text-layer call that fails outright must be redone from the image.
+ *
+ * The fast path's whole justification is that it cannot cost a page: a transport
+ * failure or an unusable reply on the text turn has to fall back to the picture
+ * the pipeline still has. Without that, switching the fast path on would turn a
+ * transient provider error into a lost page.
+ */
+async function scenarioTextLayerFallsBack() {
+  const host = createFakeHost({ failTextOnly: true })
+  const run = await pipeline.runConversion({
+    host,
+    spec: { input: LONG_PDF, outputDir: path.join(E2E_DIR, 'text-layer-fallback') },
+    config: { primaryModel: PRIMARY, reviewModels: [], dpi: 100, concurrency: 1 },
+  })
+  state.epubs.push(run.epubPath)
+
+  const page = run.report.pages[0]
+  expect('回退后 source 是 vlm+text-layer', page.source, 'vlm+text-layer')
+  expect('回退后确实把页图交给了宿主', host.__stats.imageSaves, 1)
+  expectTrue('页面没有丢：书稿仍有正文', page.chars > 0 && page.ok === true, {
+    detail: `chars = ${page.chars}, ok = ${page.ok}, failure = ${page.failure}`,
+  })
+  expect('先失败一次文本调用、再成功一次图片调用', host.__stats.calls, 2)
+  expect('报告不再把这一页算作文本层页', run.report.stats.pagesFromTextLayer, 0)
+  expectTrue('report.warnings 说明了为什么回退', run.report.warnings.some(line => /re-transcribed from its image/.test(line)),
+    { detail: `warnings = ${JSON.stringify(run.report.warnings)}` })
+
+  return `calls=${host.__stats.calls} | imageSaves=${host.__stats.imageSaves} | chars=${page.chars} | failure=${page.failure}`
+}
+
+/**
+ * (bk) A page whose text layer is an OCR overlay must be read from its image.
+ *
+ * This is the case the fast path would get wrong if it trusted `hasText` alone:
+ * the layer holds perfectly readable characters, so nothing downstream can tell
+ * it is a guess about a scan. The synthetic face name is the evidence, and the
+ * report has to say so - otherwise a user whose whole book stayed on the image
+ * path has no way to learn why.
+ */
+async function scenarioOcrLayerRefused() {
+  const pdf = path.join(OUT, 'test-ocr-layer.pdf')
+  await writeFile(pdf, buildMultiPagePdf(
+    [['A scanned page whose OCR pass added an invisible text layer, long enough to pass the floor.']],
+    'GlyphLessFont',
+  ))
+  const host = createFakeHost()
+  const run = await pipeline.runConversion({
+    host,
+    spec: { input: pdf, outputDir: path.join(E2E_DIR, 'ocr-layer') },
+    config: { primaryModel: PRIMARY, reviewModels: [], dpi: 100, concurrency: 1 },
+  })
+  state.epubs.push(run.epubPath)
+
+  const page = run.report.pages[0]
+  expect('OCR 叠层页的 source 是 vlm+text-layer', page.source, 'vlm+text-layer')
+  expect('OCR 叠层页仍然发了图', host.__stats.imageSaves, 1)
+  expect('OCR 叠层页不算文本层页', run.report.stats.pagesFromTextLayer, 0)
+  expectTrue('report.warnings 说明了拒绝理由', run.report.warnings.some(line => /text layer that was not used/.test(line)),
+    { detail: `warnings = ${JSON.stringify(run.report.warnings)}` })
+
+  return `source=${page.source} | warnings=${run.report.warnings.length} | ${run.report.warnings.find(line => /text layer/.test(line)) ?? ''}`
 }
 
 /** (b) A page that trips the control-character sentinel must be retried, cross-reviewed, and still assemble. */
@@ -5148,6 +5287,9 @@ const SCENARIOS: Array<[string, () => any]> = [
   ['(bf) 纯数字日期仍受保护、带字母叶码被清除', scenarioPureDateKeptLeafMarkRemoved],
   ['(bg) 脚注收进章末、被打断的段落接回', scenarioEndnotesCollectedAtChapterEnd],
   ['(bh) 被当成标题的句子尾巴接回段落', scenarioHeadingThatIsProse],
+  ['(bi) textLayer:false 强制走图片', scenarioTextLayerForcedOff],
+  ['(bj) 文本层调用失败时回退图片', scenarioTextLayerFallsBack],
+  ['(bk) OCR 叠层不被当成文本层', scenarioOcrLayerRefused],
 ]
 
 async function main() {

@@ -116,6 +116,10 @@ Slack token）、**无**邮箱、**无**硬编码 `Bearer`。
 
 ## 4. 真实 DSH GUI 活体验收（desktop profile，`http://127.0.0.1:53061`）
 
+> 本节是当时的快照。**侧边栏面板已退役**（第 3–5 条描述的那套 UI 不再注册），
+> 现在只剩第 6 条的 `.epub` 预览；转换入口是 `pdf2epub` 工具 + `skills/pdf2epub` 流程。
+> 保留原文是为了记录当初验证过什么，不是当前的操作手册。
+
 1. **插件加载**：`plugin_manager` 的 `install_bundle` 返回 `application: applied`，profile 内以符号链接装为 `dsh-pdf2epub@0.1.0`。
 2. **路由注册**：命令行请求 `/dsh-pdf2epub/state`、`/epub`、`/book`、`/run` 均由 404 变为 **403**：路由已注册，鉴权栅栏按设计拒绝未授权请求。
 3. **侧边栏入口**：「全局面板」导航出现「PDF 转 EPUB」条目，带图钉按钮，位于「自动化任务」与「指引使用统计」之间。

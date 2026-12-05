@@ -199,8 +199,10 @@ check('1. apply registers the "pdf2epub" namespace exactly once', () => {
     ['zh', 'en'],
     'the typed form takes the built-in baseline locale ids, not browser region tags',
   )
-  assert.deepEqual(main.locale.bound, ['pdf2epub'], 'the panel must bind the registered namespace')
-  assert.ok(main.registrations.some(entry => entry.options.name === 'main'), 'the panel still mounts')
+  assert.deepEqual(main.locale.bound, ['pdf2epub'], 'the client must bind the registered namespace')
+  // The panel is retired, so nothing may claim the `main` slot; the dictionaries
+  // still have to register, because the `.epub` reader is localised from them.
+  assert.equal(main.registrations.some(entry => entry.options.name === 'main'), false, 'no panel slot may register')
 })
 
 /* --------------------------------------- 2. inlined dictionaries vs JSON */
@@ -250,26 +252,6 @@ check('4. a second registration is swallowed by try/catch and warns once', () =>
     /already registered/i,
     'the warning must name the duplicate registration',
   )
-  assert.equal(
-    duplicate.registrations.filter(entry => entry.options.name === 'main').length,
-    2,
-    'the panel must still register after the swallowed duplicate',
-  )
-})
-
-/* ------------------------- 5. the panel renders the active dictionary, not keys */
-
-check('5. the panel renders through the registered English dictionary', () => {
-  const english = boot({ active: 'en' })
-  english.plugin.apply(english.ctx)
-  const Panel = english.registrations.find(entry => entry.options.name === 'main').component
-  english.react.begin()
-  const tree = Panel()
-  const texts = textOf(tree)
-  assert.ok(texts.includes('PDF to EPUB'), 'panel.title must come from the en dictionary')
-  assert.ok(texts.includes('Start conversion'), 'panel.start must come from the en dictionary')
-  assert.ok(texts.includes('Advanced'), 'panel.advanced must come from the en dictionary')
-  assert.ok(!texts.includes('开始转换'), 'no hard-coded Chinese copy may survive an en render')
 })
 
 /* ------------------------------------------------------------------ report */
@@ -279,6 +261,6 @@ const report = [
   `namespace: pdf2epub | locale ids: ${Object.keys(dicts).join(', ')} | ${Object.keys(dicts.zh).length} keys`,
   `inline zh === locale/zh-CN.json: ${Object.keys(dicts.zh).length}/${Object.keys(ZH_FILE).length} keys, values identical`,
   `inline en === locale/en-US.json: ${Object.keys(dicts.en).length}/${Object.keys(EN_FILE).length} keys, values identical`,
-  'duplicate registration: caught, one console.warn, panel still registered',
+  'duplicate registration: caught, one console.warn, dictionaries kept',
 ]
 process.stdout.write(`${results.join('\n')}\n${report.join('\n')}\nLOCALE OK\n`)

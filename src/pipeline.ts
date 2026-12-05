@@ -81,7 +81,7 @@
  * every reloaded revision stays in the ESM cache for the life of the process,
  * so a release still has to be verified after restarting the host.
  */
-const LOCAL_MODULE_VERSION = 13
+const LOCAL_MODULE_VERSION = 15
 
 import { createHash } from 'node:crypto'
 import type { Stats } from 'node:fs'
@@ -92,9 +92,9 @@ import path from 'node:path'
 import type { Chapter, FlattenResult, PageBlock } from './model/assemble.js'
 import type { NormalizedBlock } from './model/blocks.js'
 import type { PageCandidate, PageSnapshot } from './model/gate.js'
-import type { PromptPreviousTail, TranscriptionPrompt } from './model/prompt.js'
+import type { PageTextLine, PromptPreviousTail, TranscriptionPrompt } from './model/prompt.js'
 import type { Ledger } from './model/usage.js'
-import type { PdfHandle, RenderedPage } from './pdf/index.js'
+import type { PdfBlock, PdfHandle, RenderedPage } from './pdf/index.js'
 import type { HostPorts, ModelRoute } from './types/host.js'
 import type { ConversionProgressEvent, ConversionSpec, PipelineResult, ResolvedConfig } from './types/plugin.js'
 
@@ -117,9 +117,9 @@ async function loadVersioned<T>(specifier: string): Promise<T> {
 
 /* Every `?v=` below must equal LOCAL_MODULE_VERSION, defined above. */
 const { buildEpub } = await loadVersioned<typeof import('./epub/build.js')>('./epub/build.js')
-const { openPdf } = await loadVersioned<typeof import('./pdf/index.js')>('./pdf/index.js')
+const { openPdf, assessTextLayer } = await loadVersioned<typeof import('./pdf/index.js')>('./pdf/index.js')
 const { DROP_TYPES, parsePageJson, plainBlock, countableCharacters } = await loadVersioned<typeof import('./model/blocks.js')>('./model/blocks.js')
-const { transcriptionPrompt, retryNote } = await loadVersioned<typeof import('./model/prompt.js')>('./model/prompt.js')
+const { transcriptionPrompt, textTranscriptionPrompt, retryNote } = await loadVersioned<typeof import('./model/prompt.js')>('./model/prompt.js')
 const { checkPage, needsCrossReview, resolvePageRecord } = await loadVersioned<typeof import('./model/gate.js')>('./model/gate.js')
 const { buildChapters, flattenPages, renderChapterHtml, stripIllegalXml } = await loadVersioned<typeof import('./model/assemble.js')>('./model/assemble.js')
 const { addUsage, emptyLedger, estimateTokens, mergeLedger, normalizeUsage } = await loadVersioned<typeof import('./model/usage.js')>('./model/usage.js')
@@ -144,6 +144,11 @@ const { REASONING_HEADROOM, callModel, imageBlock, parseRoute, resolveRoute } = 
  * carry none. A page transcribed under prompt 3 classified the same ink as plain
  * `p` (footnote text flowed into the body) and could only be fixed by asking the
  * model again, so every page-3 entry is stale.
+ * 5 is deliberately NOT used: the text-layer path added an input, not a rule. Its
+ * prompt is new, so no cached page was produced under it and none can be stale,
+ * while bumping would have invalidated every cached page of every existing book
+ * and made a re-assembly re-pay for all of them. The image prompt is
+ * byte-identical to version 4.
  */
 export const PROMPT_VERSION = 4
 
@@ -291,7 +296,7 @@ export interface StoredBlock extends PageBlock {
 export interface PageRecord {
   /** 1-based document page number. */
   page: number
-  /** `vlm+text-layer` when the PDF carried a real text layer, else `vlm`. */
+  /** `text-layer`, `vlm+text-layer` or `vlm`: which input this page came from. */
   source: string
   /** Countable characters of the kept block list. */
   chars: number
@@ -712,6 +717,11 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
     const footnotePlacement = spec.footnotePlacement ?? config.footnotePlacement
     const footnoteLinks = spec.footnoteLinks ?? config.footnoteLinks
     const force = spec.force === true
+    // Whether a page carrying its own text may be read from that text instead of
+    // a rendered image. Absent everywhere means yes: the check that makes it safe
+    // lives in `assessTextLayer()`, and a caller who has a book with an OCR layer
+    // it does not trust can turn the whole path off with `textLayer: false`.
+    const textLayer = (spec.textLayer ?? config.textLayer) !== false
     // Which pages this run converts, resolved before a single page is rendered or
     // sent: bad syntax is a caller error, and it must not cost a model call. The
     // selection is NOT part of the cache key (see `settingsFingerprint`), so a
@@ -797,6 +807,14 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
     // failures: the text of the page is still good, so the page stays `ok` and only
     // the run-level `warnings` records that the book is missing a picture.
     const figureWarnings: string[] = []
+    /**
+     * `assessTextLayer` reason -> how many pages it kept on the image path.
+     *
+     * A page cache hit carries no such record (the entry was written by a run that
+     * already decided), so these counts describe the pages this run transcribed,
+     * which is exactly the population the user can still act on.
+     */
+    const layerRefusals = new Map<string, number>()
     // Two ledgers, on purpose. `ledger` holds only what *this* run spent; `reused`
     // holds the historical spend of the pages a cache hit saved us from paying
     // again. Keeping them apart is the difference between billing a rerun
@@ -837,7 +855,14 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
     const transcribe = async (pageIndex: number, previousTail: PromptPreviousTail | null = null): Promise<void> => {
       if (cancelled()) throw new Error('cancelled')
       const cached = force ? null : await readCache(cache, pageIndex)
-      if (cached !== null) {
+      // `textLayer: false` is the escape hatch for a book whose text layer reads
+      // plausibly but wrongly, so a page cached from that layer must NOT satisfy
+      // it: replaying the entry would hand back exactly the text the caller just
+      // asked to stop using, and the switch would look like it did nothing. A page
+      // cached from the image is still a hit either way - it already cost what it
+      // cost, and re-reading it would only pay again for the same bytes.
+      const replayed = cached !== null && !(textLayer === false && cached.page.source === 'text-layer')
+      if (cached !== null && replayed) {
         pages[pageIndex] = cached.page
         // A cache hit skips the model, not the pictures: the EPUB needs the PNG
         // bytes again, and the cache stores the box, not the bitmap. The box is
@@ -872,11 +897,14 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
         host, pdf, pageIndex, totalPages: pdf.pageCount,
         primary: primaryRoute, reviews: reviewRoutes,
         dpi, maxTokens, sessionId, furniture: [...furniture], previousTail, signal, reasoningEfforts,
-        imagesDir, cropRegion: cropFigure, pageInkRatio: measureInk,
+        imagesDir, cropRegion: cropFigure, pageInkRatio: measureInk, textLayer,
       })
       pages[pageIndex] = result.page
       figureAssets.push(...result.assets)
       figureWarnings.push(...result.warnings)
+      if (result.layerRefusal !== null) {
+        layerRefusals.set(result.layerRefusal, (layerRefusals.get(result.layerRefusal) ?? 0) + 1)
+      }
       mergeLedger(ledger, result.ledger)
       for (const hint of result.furniture) furniture.add(hint)
       // Only a page that actually produced book text may enter the resume cache,
@@ -935,6 +963,9 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
     emit({ phase: 'assemble', pages: pdf.pageCount, selectedPages: selectedTotal })
     const flattened = flattenPages(transcribedPages())
     const chapters = buildChapters(flattened.blocks, { splitLevel, fallbackTitle: title })
+    // One line per distinct reason, so a book that kept every page on the image
+    // path says why without repeating itself 700 times.
+    const layerWarnings = layerWarningsOf(layerRefusals)
     // What this run actually spent, plus what the cache let it skip. The same
     // object is returned directly, so a caller that never reads the report file
     // sees identical numbers. It is built before the "no book text" check
@@ -967,7 +998,7 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
         bookDir, outputName, alongsideInput,
         title, author, publisher, language, pdf, pages, flattened, chapters: [],
         tokens, cachedPages, startedAt, primaryRoute, reviewRoutes, requestedDpi, dpi,
-        figuresExtracted: figureAssets.length, figureWarnings, pathWarnings,
+        figuresExtracted: figureAssets.length, figureWarnings, pathWarnings, layerWarnings,
         selection: selection.info, cover: false, coverWarning: null,
         failed: true,
       })
@@ -1078,7 +1109,7 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
       title, author, publisher, language,
       pdf, pages, flattened, chapters, tokens, cachedPages, startedAt,
       primaryRoute, reviewRoutes, requestedDpi, dpi,
-      figuresExtracted: figureAssets.length, figureWarnings, pathWarnings,
+      figuresExtracted: figureAssets.length, figureWarnings, pathWarnings, layerWarnings,
       selection: selection.info, cover: coverImage !== null, coverSize, coverWarning,
     })
     await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`)
@@ -1131,6 +1162,11 @@ interface TranscribePageArgs {
   cropRegion: CropRegion
   /** Ink seam (`pdf.pageInkRatio` or a test replacement). */
   pageInkRatio?: PageInkRatio
+  /**
+   * Whether a page carrying a trustworthy text layer may be transcribed from
+   * that text instead of a rendered image (see {@link assessTextLayer}).
+   */
+  textLayer: boolean
 }
 
 /** What one page contributed besides the record itself. */
@@ -1140,6 +1176,96 @@ interface TranscribeOutcome {
   furniture: string[]
   assets: FigureAsset[]
   warnings: string[]
+  /**
+   * Why this page's own text layer was declined, when it had one and the run did
+   * not read it. Null for a page with no layer at all (a scan) and for a page the
+   * text path did handle, so only the interesting case reaches the report.
+   */
+  layerRefusal: string | null
+}
+
+/**
+ * Ceiling on the text-layer characters one page may send.
+ *
+ * A book page holds a few hundred to a few thousand characters; ten times that
+ * means the "page" is really a whole document in one object (a title page with
+ * the legal text of a corpus, a map legend, a table dumped as one stream). Such
+ * a page is not worth reading from text at all - the image path renders it and
+ * the model copes - so the pipeline declines the cheap path rather than inventing
+ * a truncation rule that the book would then be built on.
+ */
+const MAX_LAYER_INPUT_CHARS = 12000
+
+/**
+ * The page's text-layer lines, as the text-only prompt prints them.
+ *
+ * Lines, not blocks, on purpose: mupdf groups text blocks by proximity and on a
+ * real page folds a chapter title into the paragraph under it, so a block-level
+ * feed would hand the model one run-on line whose single size is the largest in
+ * the block - and the heading/body distinction, the only thing the layer still
+ * knows, would be gone. Per line, the title keeps its size and the body keeps
+ * its own.
+ *
+ * Empty lines are dropped rather than sent as blanks: the prompt's
+ * one-line-per-entry shape is what tells the model where a paragraph ends.
+ *
+ * @param blocks - the page's structured-text blocks.
+ * @returns one entry per non-empty line, with the size that line was set in.
+ */
+function textLinesOf(blocks: readonly PdfBlock[]): PageTextLine[] {
+  const out: PageTextLine[] = []
+  for (const block of blocks) {
+    const lines: ReadonlyArray<{ text: string; size?: number }> = Array.isArray(block.lines) && block.lines.length > 0
+      ? block.lines
+      : [block]
+    for (const line of lines) {
+      const text = line.text.trim()
+      if (text === '') continue
+      out.push(typeof line.size === 'number' && line.size > 0 ? { text, size: line.size } : { text })
+    }
+  }
+  return out
+}
+
+/**
+ * The intrinsic size the attachment store reported for one page image.
+ *
+ * `attachment` is the store's opaque `ImageAttachmentRef`; only the two
+ * dimensions are read, and only when both arrived as numbers. A text-layer page
+ * sent no image at all, so it reports null and the report says so.
+ *
+ * @param block - the image content block, or null when none was sent.
+ * @returns the size, or null when there is nothing to report.
+ */
+function imageSizeOf(block: { type: 'image'; attachment: unknown } | null): PageImageSize | null {
+  if (block === null) return null
+  const ref: { width?: unknown; height?: unknown; bytes?: unknown } =
+    block.attachment !== null && typeof block.attachment === 'object'
+      ? block.attachment as { width?: unknown; height?: unknown; bytes?: unknown }
+      : {}
+  return typeof ref.width === 'number' && typeof ref.height === 'number'
+    ? { width: ref.width, height: ref.height, bytes: typeof ref.bytes === 'number' ? ref.bytes : null }
+    : null
+}
+
+/**
+ * One human-readable line per distinct reason a page's own text layer was not read.
+ *
+ * Without this the fast path is invisible when it does not engage: a report says
+ * every page came from `vlm+text-layer`, and nothing says whether that is because
+ * the layer is an OCR overlay, because the build named no font, or because the
+ * caller passed `textLayer: false`. The line is per reason rather than per page so
+ * a 700-page book adds one sentence, not seven hundred.
+ *
+ * @param refusals - reason -> page count, as the run collected them.
+ * @returns warning lines for `report.warnings`.
+ */
+function layerWarningsOf(refusals: ReadonlyMap<string, number>): string[] {
+  const out: string[] = []
+  for (const [reason, count] of refusals) {
+    out.push(`${count} page(s) had a text layer that was not used, so their page image was transcribed instead: ${reason}`)
+  }
+  return out
 }
 
 /**
@@ -1163,30 +1289,80 @@ async function transcribePage(args: TranscribePageArgs): Promise<TranscribeOutco
   const furnitureHints = args.furniture ?? []
   const ledger: RunLedger = emptyLedger()
   const pageStarted = Date.now()
-  const rendered = await pdf.renderPage(pageIndex, { dpi })
   // `extractPageTextDetailed` is the only variant that also reports whether the
-  // page carried a real text layer, and both the cross-review decision and the
-  // page source need that; the plain extractor would leave `hasText` undefined.
+  // page carried a real text layer, and the source, the cross-review decision and
+  // (new) the choice of input all need that; the plain extractor leaves
+  // `hasText` undefined.
   const baseline = pdf.extractPageTextDetailed(pageIndex)
-  const image = await imageBlock(host, rendered.png)
-  // `attachment` is the store's opaque `ImageAttachmentRef`; only the two
-  // dimensions are read, and only when both arrived as numbers.
-  const imageRef: { width?: unknown; height?: unknown; bytes?: unknown } =
-    image.attachment !== null && typeof image.attachment === 'object'
-      ? image.attachment as { width?: unknown; height?: unknown; bytes?: unknown }
-      : {}
-  const imageSize: PageImageSize | null = typeof imageRef.width === 'number' && typeof imageRef.height === 'number'
-    ? { width: imageRef.width, height: imageRef.height, bytes: typeof imageRef.bytes === 'number' ? imageRef.bytes : null }
-    : null
-  const prompt = transcriptionPrompt({
-    pageNumber: pageIndex + 1,
-    totalPages,
-    previousTail: previousTail ?? null,
-    furnitureHint: furnitureHints,
-  })
+  // A page whose PDF carries the book's own text is transcribed from that text:
+  // the page image is then a second, much more expensive copy of information we
+  // already hold. `assessTextLayer()` is what makes the substitution safe - it
+  // refuses a synthetic (OCR) layer, one with no font evidence and one whose
+  // glyphs have no readable characters - and every refusal simply leaves the
+  // page on the image path below.
+  const layer = args.textLayer ? assessTextLayer(baseline.blocks, baseline.text) : null
+  let textLines: PageTextLine[] = []
+  let textOnly = layer !== null && layer.usable
+  if (textOnly) {
+    textLines = textLinesOf(baseline.blocks)
+    // A page too large to send as text is read from its image instead; see
+    // {@link MAX_LAYER_INPUT_CHARS}.
+    if (textLines.reduce((total, line) => total + line.text.length, 0) > MAX_LAYER_INPUT_CHARS) {
+      textOnly = false
+      textLines = []
+    }
+  }
+
+  // Only what this page actually needs: a text-layer page renders nothing, which
+  // is the saving (no render, no PNG, no upload) rather than a cosmetic detail.
+  let image: { type: 'image'; attachment: unknown } | null = null
+  if (!textOnly) {
+    const rendered = await pdf.renderPage(pageIndex, { dpi })
+    image = await imageBlock(host, rendered.png)
+  }
+  let imageSize = imageSizeOf(image)
+  let prompt = textOnly
+    ? textTranscriptionPrompt({
+      pageNumber: pageIndex + 1,
+      totalPages,
+      lines: textLines,
+      previousTail: previousTail ?? null,
+      furnitureHint: furnitureHints,
+    })
+    : transcriptionPrompt({
+      pageNumber: pageIndex + 1,
+      totalPages,
+      previousTail: previousTail ?? null,
+      furnitureHint: furnitureHints,
+    })
 
   let attempt = await transcribeOnce({ host, route: primary, prompt, image, maxTokens, sessionId, signal, ledger, reasoningEfforts })
   let verdict = checkPage(attempt.page, { baselineText: baseline.text })
+
+  // The text path only ever saves money; it must never cost a page. When the
+  // cheap call comes back with nothing usable at all (transport failure, no JSON,
+  // or a reasoning phase that ate the answer) the page is redone from the image,
+  // exactly as it would have been without this feature. A page that merely fails
+  // its sentinels is NOT re-done from the image: the model had the page's own text
+  // in front of it, so a dropped sentence is the model's doing and the picture
+  // would not have fixed it.
+  let fallbackNote: string | null = null
+  if (textOnly && attempt.page.failureKind !== null) {
+    const rendered = await pdf.renderPage(pageIndex, { dpi })
+    image = await imageBlock(host, rendered.png)
+    imageSize = imageSizeOf(image)
+    textOnly = false
+    fallbackNote = `the text-only call produced no usable answer (${attempt.page.error ?? attempt.page.failureKind}), `
+      + 'so the page was re-transcribed from its image'
+    prompt = transcriptionPrompt({
+      pageNumber: pageIndex + 1,
+      totalPages,
+      previousTail: previousTail ?? null,
+      furnitureHint: furnitureHints,
+    })
+    attempt = await transcribeOnce({ host, route: primary, prompt, image, maxTokens, sessionId, signal, ledger, reasoningEfforts })
+    verdict = checkPage(attempt.page, { baselineText: baseline.text })
+  }
 
   if (!verdict.ok) {
     // `prompt` must be passed again: a retry is a second full call, not a delta.
@@ -1204,7 +1380,10 @@ async function transcribePage(args: TranscribePageArgs): Promise<TranscribeOutco
   const candidates: PageCandidate[] = [{ text: pageText(attempt.page), page: attempt.page }]
   const models = [`${primary.provider}/${primary.model}`]
   let reviewed = false
-  if (needsCrossReview(verdict, baseline.hasText)) {
+  // A reviewer only helps where the primary's answer is in doubt. On a text-layer
+  // page the primary read the page's own characters, which is the strongest
+  // evidence any reviewer could be given.
+  if (needsCrossReview(verdict, textOnly || baseline.hasText)) {
     for (const route of reviews) {
       const extra = await transcribeOnce({ host, route, prompt, image, maxTokens, sessionId, signal, ledger, reasoningEfforts })
       candidates.push({ text: pageText(extra.page), page: extra.page })
@@ -1258,7 +1437,10 @@ async function transcribePage(args: TranscribePageArgs): Promise<TranscribeOutco
   const raw = error !== null || failure !== null ? rawExcerpt(kept.raw) : ''
   const page: PageRecord = {
     page: pageIndex + 1,
-    source: baseline.hasText ? 'vlm+text-layer' : 'vlm',
+    // Three sources, kept apart because they cost three different things:
+    // `text-layer` paid for no page render at all, `vlm+text-layer` had a layer
+    // but read the image (a refused layer, or an OCR one), `vlm` is a plain scan.
+    source: textOnly ? 'text-layer' : baseline.hasText ? 'vlm+text-layer' : 'vlm',
     chars: countableCharacters(kept.blocks),
     baselineChars: baseline.text.replace(/\s+/g, '').length,
     ratio: resolved.verdict.ratio,
@@ -1299,6 +1481,11 @@ async function transcribePage(args: TranscribePageArgs): Promise<TranscribeOutco
     furniture,
     assets: figureResult.assets,
     warnings: figureResult.warnings,
+    // Only a page that HAD a text layer and was not read from it is worth a
+    // report line: a scan has no layer to decline, and a text-layer page was
+    // read the cheap way. The fallback note outranks the refusal reason - the
+    // layer was fine, the model was not.
+    layerRefusal: baseline.hasText && !textOnly ? fallbackNote ?? layer?.reason ?? null : null,
   }
 }
 
@@ -1468,7 +1655,8 @@ interface TranscribeOnceArgs {
   host: HostPorts
   route: ModelRoute
   prompt: TranscriptionPrompt
-  image: { type: 'image'; attachment: unknown }
+  /** The page image; absent on the text-layer path, which sends text only. */
+  image?: { type: 'image'; attachment: unknown } | null
   maxTokens: number
   sessionId: string
   signal?: AbortSignal
@@ -1517,7 +1705,9 @@ async function transcribeOnce(args: TranscribeOnceArgs): Promise<TranscribeOnceR
     model: route.model,
     system: prompt.system,
     user,
-    image,
+    // `undefined` (not `null`) is what `callModel` reads as "no image"; the
+    // text-layer path sends a text-only turn and never touches the store.
+    ...image === null || image === undefined ? {} : { image },
     maxTokens,
     // From the route's own capability report, never guessed: an unsupported level
     // makes the Host throw UNSUPPORTED_REASONING_EFFORT.
@@ -1530,8 +1720,12 @@ async function transcribeOnce(args: TranscribeOnceArgs): Promise<TranscribeOnceR
   const usage = normalizeUsage(outcome.usage)
   addUsage(ledger, usage, outcome.usage)
   if (usage === null && outcome.text !== '') {
-    // Provider reported nothing usable; keep an estimate so the report is never blank.
-    const inputEstimate = estimateTokens(prompt.user) + 1200
+    // Provider reported nothing usable; keep an estimate so the report is never
+    // blank. The image term is what the page image costs the model, so it is
+    // counted only when this turn actually carried one: a text-layer page sends
+    // no image and must not be billed for one in the fallback estimate.
+    const imageTokens = image === undefined || image === null ? 0 : 1200
+    const inputEstimate = estimateTokens(prompt.system) + estimateTokens(prompt.user) + imageTokens
     const outputEstimate = estimateTokens(outcome.text)
     ledger.input += inputEstimate
     ledger.output += outputEstimate
@@ -1641,6 +1835,8 @@ interface BuildReportArgs {
   figuresExtracted?: number
   /** Figures that fell back to caption-only. */
   figureWarnings?: string[]
+  /** Pages whose own text layer was declined, summarised per reason. */
+  layerWarnings?: string[]
   /** Warnings about where the artifacts live (legacy page-cache migration, a cover that could not be written next to the book). */
   pathWarnings?: string[]
   /** Resolved page selection, or null for a whole-book run. */
@@ -1687,6 +1883,7 @@ function buildReport(args: BuildReportArgs): Report {
     : 0
   const figureWarnings: string[] = Array.isArray(args.figureWarnings) ? args.figureWarnings : []
   const pathWarnings: string[] = Array.isArray(args.pathWarnings) ? args.pathWarnings : []
+  const layerWarnings: string[] = Array.isArray(args.layerWarnings) ? args.layerWarnings : []
   const selection = args.selection ?? null
   const cover = args.cover === true
   const coverSize = args.coverSize ?? null
@@ -1743,7 +1940,12 @@ function buildReport(args: BuildReportArgs): Report {
     },
     stats: {
       pagesTranscribed: list.length,
-      pagesFromTextLayer: list.filter(page => page.source === 'vlm+text-layer').length,
+      // Pages read from the PDF's own text layer, i.e. those that cost no page
+      // render at all. A page whose layer was refused (an OCR overlay, no font
+      // evidence, unreadable glyphs) is `vlm+text-layer` and is deliberately not
+      // counted here: it was transcribed from the image, which is the thing this
+      // number describes saving.
+      pagesFromTextLayer: list.filter(page => page.source === 'text-layer').length,
       pagesCrossReviewed: list.filter(page => page.reviewed).length,
       pagesDegraded: list.filter(page => page.degraded).length,
       pagesFailed: failedPages.length,
@@ -1810,6 +2012,10 @@ function buildReport(args: BuildReportArgs): Report {
       ...(failureWarning === null ? [] : [failureWarning]),
       ...(reasoningWarning === null ? [] : [reasoningWarning]),
       ...figureWarnings,
+      // Pages that HAD a text layer the pipeline declined to read: the run paid
+      // for their images, and without this line nothing would say why the cheap
+      // path did not engage (see `assessTextLayer`).
+      ...layerWarnings,
       // Where the files went: a legacy page cache that could not be moved, or a
       // cover that could not be written beside the book. Neither costs a page.
       ...pathWarnings,

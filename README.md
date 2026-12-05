@@ -12,7 +12,7 @@
 
 ## 工作原理
 
-PDF 按 `dpi`（有效上限 150）渲染成页图，每页一次视觉转录，模型按 `src/model/prompt.ts` 的 14 条铁律返回结构化块（标题、段落、列表、表格、图注、脚注、页眉页脚等）。页级哨兵做确定性检查：块非空、无控制字符、单块不超过 12000 字符；该页有文本层且基线不少于 120 字符时，转录字数还须落在基线 ±15% 内。哨兵不过先在主模型上带问题重试一次；仍不过、或页面本就没有文本层，则交给 `reviewModels` 交叉复核，按字符相似度选 medoid，一致性低于 0.9 记 `degraded`。装配阶段再做确定性的修复（书眉逐页降级、页码 / 叶码清除、标点归一、标题层级 clamp、括号配对、跨页与跨家具续接），按 `splitLevel` 切章，写出 EPUB 3、`book.json` 和 `report.json`。
+PDF 按 `dpi`（有效上限 150）渲染成页图，每页一次视觉转录，模型按 `src/model/prompt.ts` 的 14 条铁律返回结构化块（标题、段落、列表、表格、图注、脚注、页眉页脚等）。**页图不是每页都发**：PDF 自带可信文本层时（数字版书），这一页从文本转写，渲染和上传都省掉，见下面「文本层快路径」。页级哨兵做确定性检查：块非空、无控制字符、单块不超过 12000 字符；该页有文本层且基线不少于 120 字符时，转录字数还须落在基线 ±15% 内。哨兵不过先在主模型上带问题重试一次；仍不过、或页面本就没有文本层，则交给 `reviewModels` 交叉复核，按字符相似度选 medoid，一致性低于 0.9 记 `degraded`。装配阶段再做确定性的修复（书眉逐页降级、页码 / 叶码清除、标点归一、标题层级 clamp、括号配对、跨页与跨家具续接），按 `splitLevel` 切章，写出 EPUB 3、`book.json` 和 `report.json`。
 
 前 3 页按顺序跑：它们的页眉页脚给全书做提示，第 2、3 页还各自拿到上一页的结尾；其余页按 `concurrency` 并发。页与页没有依赖，所以缓存粒度就是页。
 
@@ -58,7 +58,7 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 
 运行时依赖 `mupdf`（渲染与文本层）和 `fflate`（EPUB 打包），随插件安装。
 
-**必须配置 `primaryModel` 才能转换。** 留空不阻止插件加载，面板照常出现；点「开始转换」时才报 `primaryModel is not configured`。单次调用传 `model` 可以覆盖配置。
+**必须配置 `primaryModel` 才能转换。** 留空不阻止插件加载（工具仍在），调用时才报 `primaryModel is not configured`。单次调用传 `model` 可以覆盖配置。
 
 ## 配置项
 
@@ -74,15 +74,17 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 | `splitLevel` | integer | `2` | 1–6 | 从哪级标题开始新章节 |
 | `footnotePlacement` | chapter / inline | `chapter` | — | 页脚注的去处：`chapter` 收进本章末尾的「注释」小节，正文标记与注文双向链接；`inline` 保留原位置，就地渲染成 `<aside>` |
 | `footnoteLinks` | boolean | `true` | — | 仅 `chapter` 生效：正文标记 ↔ 注文序号互链；关掉后两侧都只是普通字符 |
+| `textLayer` | boolean | `true` | — | PDF 自带可信文本层时，从文本转写而不是渲染并上传页图（见下面「文本层快路径」）；关掉强制每页都走图片 |
 | `language` | string | `zh-CN` | — | 写入 EPUB 的语言标记；也是注释小节标题的语言（中文「注 释」，其他 `Notes`） |
 | `outputDir` | string | 空（PDF 所在目录） | — | 产物根目录，不存在会自动创建 |
 
 数值经 `index.ts` 归一化后再由 pipeline clamp 一次；传无法转成数字的值时落到区间下界。
 
-## 两个使用入口
+## 使用入口
 
-1. **侧边栏面板**：标题「PDF 转 EPUB」。填路径或点「浏览…」选 PDF →「开始转换」→ 徽标依次显示 排队中 / 渲染页面 / 转录中 / 组装 EPUB / 已完成（失败显示 失败，可「重试」，跑过后变「重新转换」）。旁边是页码进度、token 用量和耗时。「高级」里覆盖模型（读 `modelCatalog` 下拉，读不到回退手填）、复核模型、DPI、并发。完成后下方阅读区直接显示成书，可「收起阅读区」，有目录和上一章 / 下一章。
-2. **agent 工具 `pdf2epub`**：对话里直接触发，同步等到成书才返回。
+**只有一个：agent 工具 `pdf2epub`**（对话里调用，同步等到成书才返回）。侧边栏面板已退役——转书是批量活，点面板反而是打扰；大书按批转的流程写在 `skills/pdf2epub/SKILL.md` 里，配套 `report-summary.mjs` 读报告、算下一批。
+
+转换完的书在文件树里点开就能读（见下面「`.epub` 在 DSH 里阅读」），这是客户端仍然保留的唯一界面。
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
@@ -96,13 +98,16 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 | `splitLevel` | number | 切章标题级别，1–6 |
 | `footnotePlacement` | string | `chapter` / `inline`，覆盖 `footnotePlacement`；见下面「脚注怎么放」 |
 | `footnoteLinks` | boolean | 覆盖 `footnoteLinks`：`false` 时不生成任一次跳转 |
+| `textLayer` | boolean | 覆盖 `textLayer`：`false` 时每一页都渲染成图再转录 |
 | `pages` | string | 要转换的页，语法 `"1-5,31-35,73"`（1 起、逗号分隔、闭区间）；省略即全书 |
 | `excludePages` | string | 要排除的页，语法同 `pages`；在 `pages` 之后生效（`pages: "1-3"` + `excludePages: "2"` 只转 1、3） |
 | `cover` | boolean | 用第 1 页渲染封面 PNG（长边约 1400px）并声明为包封面；默认关 |
 | `title` / `author` / `publisher` | string | 覆盖 EPUB 元数据；优先级为 调用方 > PDF 自身 `/Title`、`/Author` > 文件名 |
 | `force` | boolean | 忽略页缓存全部重转 |
 
-返回 `ok`、`epubPath`、`reportPath`、`bookJsonPath`、`pages`、`chapters`、`tokens{input,output,total}`、`degradedPages`。两个入口走同一条 `runConversion`，缓存、进度和报告一致；面板走后台作业（`POST /dsh-pdf2epub/run` 起作业，`GET /state` 读进度，`GET /book`、`GET /file` 读产物，`GET /epub` 解包任意 `.epub`）。页数硬上限 5000。
+返回 `ok`、`epubPath`、`reportPath`、`bookJsonPath`、`pages`、`chapters`、`tokens{input,output,total}`、`degradedPages`。细节（逐页失败、缓存命中、token 账本）在 `reportPath` 指向的 JSON 里，用 `skills/pdf2epub/report-summary.mjs` 一行看完。页数硬上限 5000。
+
+大书按批转：`pages:"1-40"` → 读报告 → `pages:"41-80"` …… 最后 `pages:"1-764"` 装配（全命中缓存，零模型调用）。完整流程和验收标准见 `skills/pdf2epub/SKILL.md`。
 
 ## 脚注怎么放
 
@@ -115,6 +120,25 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 3. **双向链接**。正文里的 `①` 变成 `<a class="noteref" id="fnref1" href="#fn1" epub:type="noteref" role="doc-noteref">`，注文开头的 `①` 变成 `<a class="noteback" href="#fnref1" epub:type="backlink">`（`id="fnref1"` 是回链的落点，去掉它回链就指空）。配对靠**字符相等 + 出现顺序**，不靠位置：纸上一页的编号从 `①` 重新数，整章里 `①` 会出现十几次，只有顺序能区分。找不到标记的注（转录时标记丢了，或 `＊` 这类无编号注）照样列出，只是那一侧不带链接。
 
 `footnotePlacement: "inline"` 保留旧行为，把注文就地渲染成 `<aside class="footnote" epub:type="footnote">`，适合只想弹出脚注、不想跳到章末的阅读器。`footnoteLinks: false` 则保留章末小节但不生成任何跳转，适合正文里所有 `<a>` 都会被染色的阅读器。
+
+## 文本层快路径（省页图）
+
+数字版 PDF 的文字本来就是文件里的字符，渲染成图再让模型"看图读字"等于把已有信息丢掉重买一遍。所以只要这一页的文本层可信，插件就从文本转写：**不渲染、不存 PNG、不上传页图**，只把文字交给模型判断块类型——一行一条，行首带这一行的字号（`[18] Chapter Three` / `[10] In the year 1494…`），标题层级就靠这个字号差来判断。
+
+什么算"可信"由 `assessTextLayer()`（`src/pdf/index.ts`）按文本层自己的证据决定，三条任一不过就走图片：
+
+| 判据 | 拒绝理由 |
+| --- | --- |
+| 字体不是扫描件的合成字体 | 印刷页会写出它真正用的字体（`SimSun`、`Helvetica`）；Tesseract 之类的 OCR 叠层只能用 `GlyphLessFont` 这种编出来的名字，那种"文字"是对一张图的猜测，而那张图还在手上 |
+| 至少报了一个字体名 | 取不到字体信息就无法为字符背书；不为未知的层省这一页 |
+| 控制字符 / 私用区字符少于 2% | 缺 `/ToUnicode` 的层有字形没字符，照抄会把乱码印进书里 |
+
+页标记为 `text-layer`；被判不信任、或用 `textLayer: false` 关掉时是 `vlm+text-layer`（有文本层但读的是图），纯扫描件是 `vlm`。`report.stats.pagesFromTextLayer` 只数 `text-layer`。
+
+**快路径不会弄丢页**：文本调用彻底失败（传输错误 / 不是 JSON / 推理吃光预算）时会立刻改用页图重做一次；只是哨兵不过（漏段、控制字符）不会重发图——模型手上已经有这一页的全部文字，漏读是它的问题，看图也救不回来。
+
+**什么时候该关掉**：文本层"读得通但读错了"的书（劣质 OCR 叠层，字体名看起来正常）。自动判据看不见这种情况，传 `textLayer: false` 让每页都走图片——已经按文本层缓存过的页会被判为未命中、重新转录，不用再传 `force`。
+
 ## 分批转写大书
 
 `pages` / `excludePages` 是分批的基础：不在选择里的页既不会渲染也不会送模型，也不进 EPUB。页缓存**不含**页选择，缓存键是「这本书的第 N 页 + 这套设置」，所以
@@ -129,9 +153,9 @@ pages: "1-40"  →  pages: "41-80"  →  …  →  pages: "1-764"
 
 ## `.epub` 在 DSH 里阅读
 
-文件树点开任意 `.epub`（文件 ≤64 MiB）即可：客户端注册 `documentPreviews` 的 `epub` 扩展名（`extensions` / `binaryExtensions` 均为 `['epub']`，`loading: 'renderer'`），宿主 `GET /dsh-pdf2epub/epub?path=…` 解包 OPF、spine 和 nav，返回标题、目录、章节 HTML、CSS 和图片。图片作为 data URL 内联（单图 ≤2 MiB、累计 ≤24 MiB、解压总量 ≤256 MiB，超预算的图跳过），客户端把书的样式作用到 `.p2e-book` 容器并按标签 / 属性白名单重建正文，正文与图片不发起外部请求。路径可绝对；工作区相对路径要带 `sessionId`，宿主按该会话工作目录解析。宿主没有 `documentPreviews` 服务时预览跳过，面板不受影响。
+文件树点开任意 `.epub`（文件 ≤64 MiB）即可：客户端注册 `documentPreviews` 的 `epub` 扩展名（`extensions` / `binaryExtensions` 均为 `['epub']`，`loading: 'renderer'`），宿主 `GET /dsh-pdf2epub/epub?path=…` 解包 OPF、spine 和 nav，返回标题、目录、章节 HTML、CSS 和图片。图片作为 data URL 内联（单图 ≤2 MiB、累计 ≤24 MiB、解压总量 ≤256 MiB，超预算的图跳过），客户端把书的样式作用到 `.p2e-book` 容器并按标签 / 属性白名单重建正文，正文与图片不发起外部请求。路径可绝对；工作区相对路径要带 `sessionId`，宿主按该会话工作目录解析。宿主没有 `documentPreviews` 服务时预览跳过，插件其余部分不受影响。
 
-> **实测状态**：desktop profile 下从文件树或 `present` 卡片点开 `.epub` 可正常阅读（左侧目录、顶部书名作者、切目录后正文与高亮同步）；面板内嵌阅读区加载真实成书尚未验证。
+> **实测状态**：desktop profile 下从文件树或 `present` 卡片点开 `.epub` 可正常阅读（左侧目录、顶部书名作者、切目录后正文与高亮同步）。
 
 ## 产出物
 
@@ -200,15 +224,15 @@ npm ci               # 锁文件安装（CI 用的就是这一步；prepare 会�
 npm run build        # tsc -p tsconfig.json      → dist/（运行时代码）
 npm run build:test   # tsc -p tsconfig.test.json → dist-test/（测试代码）
 npm test             # pretest 先跑两次构建，再跑 5 套编译后的测试
-npm run test:harness # 宿主路由 / 客户端 / 预览 / 模型选择 / 文件选择器 / 安全（9 套）
+npm run test:harness # 宿主路由 / 客户端 / 预览 / 安全（7 套）
 npm run check        # 静态检查 + npm pack 清单（不联网、不发模型调用）
 npm run ci           # 完整门禁：check + test + test:harness
 ```
 
 源码全是 TypeScript：插件入口 `index.ts` / `client.ts` 与 `src/**/*.ts` 编译到 `dist/`，测试脚本是 `src/**/*.test.mts`、`test/**/*.mts`，编译到 `dist-test/`。`dist/`、`dist-test/` 都是生成的、已 gitignore，仓库里没有手写 JavaScript。
 
-`npm test`：`src/pdf/smoke.mts`、`src/model/test.mts`（64 tests）、`src/epub/test.mts`（31 checks，含 EPUB 2 NCX 回退）、`src/epub/hardening.test.mts`（30）、`test/e2e.mts`（60 场景 565 检查）；跑的是 `dist-test/` 里的编译产物。
-`npm run test:harness`：`host-check`（44）、`epub-route-check`（18）、`client-check`（16）、`locale-check`（5）、`preview-check`（11）、`route-path`（10）、`security-check`（76，本机无 Edge/Chrome 时浏览器层 SKIP；设置 `PDF2EPUB_REQUIRE_BROWSER=1` 则找不到浏览器即失败）、`model-select-check`、`picker-check`（后两者只打印 OK，不打条数）。脚本在 `test/harness/`（`.mts`，编译到 `dist-test/test/harness/`），产物写 `.out/`（已 gitignore）；需要样例书的脚本用 `dist/src/epub/build.js` 运行时自建，读取的 `client.js` / `server.js` 等也是 `dist/` 里的编译产物。`pretest:harness` 负责先跑两次构建，所以干净克隆上直接 `npm run test:harness` 即可。e2e 需要的 `.out/test.pdf` 与 `.out/test-long.pdf` 由 `npm test` 的第一项（`node dist-test/src/pdf/smoke.mjs`）生成；只跑 e2e 前先 `npm run build:test && node dist-test/src/pdf/smoke.mjs`。
+`npm test`：`src/pdf/smoke.mts`、`src/model/test.mts`（64 tests）、`src/epub/test.mts`（31 checks，含 EPUB 2 NCX 回退）、`src/epub/hardening.test.mts`（30）、`test/e2e.mts`（63 场景 582 检查）；跑的是 `dist-test/` 里的编译产物。
+`npm run test:harness`：`host-check`（13，工具 + skill + 唯一路由）、`epub-route-check`（18）、`client-check`（6，加载器契约 + 只注册 `.epub` 阅读器）、`locale-check`（4）、`preview-check`（11）、`route-path`（10）、`security-check`（75，本机无 Edge/Chrome 时浏览器层 SKIP；设置 `PDF2EPUB_REQUIRE_BROWSER=1` 则找不到浏览器即失败）。脚本在 `test/harness/`（`.mts`，编译到 `dist-test/test/harness/`），产物写 `.out/`（已 gitignore）；需要样例书的脚本用 `dist/src/epub/build.js` 运行时自建，读取的 `client.js` / `server.js` 等也是 `dist/` 里的编译产物。`pretest:harness` 负责先跑两次构建，所以干净克隆上直接 `npm run test:harness` 即可。e2e 需要的 `.out/test.pdf` 与 `.out/test-long.pdf` 由 `npm test` 的第一项（`node dist-test/src/pdf/smoke.mjs`）生成；只跑 e2e 前先 `npm run build:test && node dist-test/src/pdf/smoke.mjs`。
 `npm run check`：`check-static` 用 `node --check` 解析 `dist/` + `dist-test/` 里的全部 JS 模块（当前 46 个），校验两个 locale 的键与占位符对齐、`package.json` / `dist/index.js` / `cordis.patch.yml` / 锁文件四处身份一致、`exports` 与 `files` 条目落盘存在；`check-package` 读 `npm pack --dry-run` 的真实清单，要求 17 个运行时条目（其中 `dist/**` 9 个）在包里且不混入 `src/`、`test/`、`dist-test/`、`notes/`、`.github/`、`.out/`、PDF/EPUB 产物。
 
 ## 持续集成与合并门禁

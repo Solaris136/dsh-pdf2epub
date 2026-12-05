@@ -75,6 +75,15 @@ export interface RenderedPageWithDpi extends RenderedPage {
   dpi: number;
 }
 
+/** One line of structured text, with the face and size it was set in. */
+export interface PdfLine {
+  text: string;
+  /** Font size in points, when the build reports one. */
+  size?: number;
+  /** Font name, when the build reports one. */
+  font?: string;
+}
+
 /** One structured-text block: its text and its box in page points. */
 export interface PdfBlock {
   text: string;
@@ -84,6 +93,34 @@ export interface PdfBlock {
   h: number;
   /** stext block type; `'text'` when the mupdf build omits it. */
   type: string;
+  /**
+   * The block's lines, in reading order; `text` is these joined.
+   *
+   * The text-layer path needs LINE granularity, not block granularity: mupdf
+   * groups by proximity, and on a real page it happily folds an 18pt chapter
+   * title into the paragraph under it - the block then reports one size (the
+   * largest) and the only typographic signal the layer still had is gone. Read
+   * per line, the title keeps its 18pt and the body keeps its 10pt, which is
+   * what the text-only prompt turns back into `h1` and `p`.
+   */
+  lines: PdfLine[];
+  /**
+   * Font name most of the block's lines are set in, when the build reports one.
+   *
+   * It is how a text layer tells a typeset page from a scan: a page a publisher
+   * typeset names the faces its designer chose (`SimSun`, `MinionPro-Regular`),
+   * while the invisible layer an OCR pass drops on top of a scan is set in one
+   * synthetic face - Tesseract writes `GlyphLessFont`. See
+   * {@link assessTextLayer} for the decision this feeds.
+   */
+  font?: string;
+  /**
+   * Largest font size in the block, in points, when the build reports one.
+   *
+   * A block-level summary for callers that only need one number; the honest
+   * per-line facts live in {@link lines}.
+   */
+  size?: number;
 }
 
 /** `extractPageText` result: the page text plus how many blocks produced it. */
@@ -140,6 +177,29 @@ const MAX_CROP_LONG_EDGE = 1600;
 const DEFAULT_FIGURE_DPI = 200;
 /** Below this many non-whitespace chars a page is treated as a scan (image only). */
 const MIN_TEXT_CHARS = 20;
+/**
+ * Font names that mark a *synthetic* text layer.
+ *
+ * A scanned page that was run through OCR carries an invisible text layer so the
+ * PDF becomes selectable. That layer is not the book's own text: it is whatever
+ * the OCR engine guessed, set in a face the engine had to invent, because there
+ * is no font in the file to describe it. Tesseract names it `GlyphLessFont`;
+ * other engines reach for `OCR`, `NotDef` or `Hidden`. {@link assessTextLayer}
+ * refuses to read from such a layer: the image those letters came from is the
+ * better source, and it is exactly what the page's own scan still holds.
+ */
+const SYNTHETIC_FACE_RE = /glyphless|tesseract|ocr|notdef|notdefglyph|hidden/i;
+/**
+ * Share of a text layer that may be control or private-use code points before
+ * the layer is called broken.
+ *
+ * This is the missing-`/ToUnicode` failure: the extractor gets bytes back but no
+ * way to name them, and every glyph arrives as U+E000..U+F8FF or a C0 control.
+ * Such a layer is complete-looking and worthless - a model told to transcribe
+ * faithfully would copy the garbage into the book - so it must be rejected on
+ * the layer's own evidence, not on the model's answer.
+ */
+const UNREADABLE_CHAR_SHARE = 0.02;
 /** Structured-text extraction options; keeps intra-line spacing intact. */
 const STEXT_OPTIONS = 'preserve-whitespace';
 /**
@@ -295,12 +355,19 @@ function nodeText(node: unknown): string {
   return '';
 }
 
-/** Turn one stext JSON block into { text, box, type }. */
+/** Turn one stext JSON block into { text, box, type, lines, font, size }. */
 function blockFromJson(block: unknown): PdfBlock {
   const record: Record<string, unknown> = block && typeof block === 'object' ? (block as Record<string, unknown>) : {};
   const box = bboxToBox(record.bbox);
   const type = typeof record.type === 'string' ? record.type : 'text';
   let text = '';
+  const outLines: PdfLine[] = [];
+  // Block-level summaries of line-level facts, kept for callers that want one
+  // number: the face most lines use, and the largest size in the block. They are
+  // summaries, not truth - mupdf may fold a heading into the paragraph under it,
+  // which is why `lines` carries the per-line face and size the text path reads.
+  const faces = new Map<string, number>();
+  let size = 0;
   const lines = Array.isArray(record.lines) ? record.lines : [];
   for (const line of lines) {
     const lineRecord = line && typeof line === 'object' ? (line as Record<string, unknown>) : undefined;
@@ -310,9 +377,72 @@ function blockFromJson(block: unknown): PdfBlock {
     const lineText = cleanLine(nodeText(line) || nodeText(firstSpan));
     if (!lineText) continue;
     text = joinText(text, lineText);
+    const face = nodeFont(lineRecord) ?? (Array.isArray(spans) ? firstLineFont(spans) : null);
+    const entry: PdfLine = { text: lineText };
+    if (face !== null) {
+      if (face.name !== '') {
+        faces.set(face.name, (faces.get(face.name) ?? 0) + 1);
+        entry.font = face.name;
+      }
+      if (face.size > 0) {
+        entry.size = face.size;
+        if (face.size > size) size = face.size;
+      }
+    }
+    outLines.push(entry);
   }
-  if (!text) text = cleanLine(nodeText(block));
-  return { text, ...box, type };
+  if (!text) {
+    text = cleanLine(nodeText(block));
+    if (text !== '') outLines.push({ text });
+  }
+  const out: PdfBlock = { text, ...box, type, lines: outLines };
+  const dominant = dominantFace(faces);
+  if (dominant !== '') out.font = dominant;
+  if (size > 0) out.size = size;
+  return out;
+}
+
+/**
+ * Read the font a line (or span) is set in.
+ *
+ * mupdf's stext JSON carries a `font` object per line - `{ name, family, weight,
+ * style, size }` - and a build may instead put `fontName` / `size` directly on
+ * the node. Both shapes are accepted; a node with neither reports null rather
+ * than a zero-size guess, so "this build says nothing" stays distinguishable from
+ * "this build says 0pt".
+ */
+function nodeFont(node: Record<string, unknown> | undefined): { name: string; size: number } | null {
+  if (node === undefined) return null;
+  const font = node.font;
+  const record = font !== null && typeof font === 'object' ? (font as Record<string, unknown>) : undefined;
+  const name = typeof record?.name === 'string'
+    ? record.name
+    : typeof node.fontName === 'string' ? node.fontName : '';
+  const raw = record?.size ?? node.size;
+  const size = Number(raw);
+  const valid = Number.isFinite(size) && size > 0;
+  if (name === '' && !valid) return null;
+  return { name, size: valid ? size : 0 };
+}
+
+/** Font of the first span that reports one, for a build that hangs the face there. */
+function firstLineFont(spans: readonly unknown[]): { name: string; size: number } | null {
+  for (const span of spans) {
+    const record = span !== null && typeof span === 'object' ? (span as Record<string, unknown>) : undefined;
+    const face = nodeFont(record);
+    if (face !== null) return face;
+  }
+  return null;
+}
+
+/** The face used by most lines, or `''` when no line reported one. */
+function dominantFace(faces: ReadonlyMap<string, number>): string {
+  let best = '';
+  let count = 0;
+  for (const [name, seen] of faces) {
+    if (seen > count) { best = name; count = seen; }
+  }
+  return best;
 }
 
 /** Parse stext JSON defensively; hierarchical block shapes differ between mupdf builds. */
@@ -334,7 +464,7 @@ function blocksFromStructuredText(stext: mupdf.StructuredText): PdfBlock[] {
   if (!blocks.length) {
     // The optional call survives from the JS: older builds may lack `asText`.
     const fallback = cleanLine(String(stext.asText?.() ?? ''));
-    if (fallback) blocks.push({ text: fallback, x: 0, y: 0, w: 0, h: 0, type: 'text' });
+    if (fallback) blocks.push({ text: fallback, x: 0, y: 0, w: 0, h: 0, type: 'text', lines: [{ text: fallback }] });
   }
   return blocks;
 }
@@ -350,6 +480,81 @@ function joinBlocks(blocks: readonly PdfBlock[]): string {
 
 function countSignificant(text: unknown): number {
   return String(text ?? '').replace(/\s+/g, '').length;
+}
+
+/** What one page's text layer is worth as a substitute for the page image. */
+export interface TextLayerAssessment {
+  /** True when the extracted text can stand in for rendering the page. */
+  usable: boolean;
+  /** Why the layer cannot be trusted, or null when it can. */
+  reason: string | null;
+  /** Distinct font names found on the page, in first-seen order. */
+  fonts: string[];
+  /** Distinct font sizes found on the page, ascending. */
+  sizes: number[];
+}
+
+/**
+ * Decide whether a page's text layer can replace the page image.
+ *
+ * The pipeline transcribes either from a rendered page or, when the PDF carries
+ * a real text layer, from that text - the image is then pure cost, about a third
+ * of one page's billed tokens. That substitution is only safe when the layer
+ * really is the page's text, so this answers one question with evidence the layer
+ * itself carries:
+ *
+ * - a layer whose face is synthetic (`GlyphLessFont`) came out of an OCR run over
+ *   a scan: the text is a guess about an image the pipeline still has;
+ * - a layer with no font information at all cannot be judged, and an unjudged
+ *   layer is not worth a page of book;
+ * - a layer full of private-use or control code points lost its `/ToUnicode`
+ *   map: it has glyphs but no characters, and copying it would print garbage.
+ *
+ * The positive evidence is deliberately thin (`>= 20` significant characters,
+ * a named face, readable code points): a typeset page of a book passes all
+ * three with room to spare, and every check that fails leaves the page on the
+ * image path it has always used, so an unknown build or an odd PDF costs money
+ * rather than quality.
+ *
+ * @param blocks - the page's structured-text blocks, fonts included.
+ * @param text - the page's joined text layer.
+ * @returns the verdict, its reason, and the fonts/sizes found (for the report).
+ */
+export function assessTextLayer(blocks: readonly PdfBlock[], text: string): TextLayerAssessment {
+  const fonts: string[] = [];
+  const sizes: number[] = [];
+  for (const block of blocks) {
+    // Line granularity: a block can mix faces and sizes (mupdf folds a heading
+    // into the paragraph under it), and it is the lines that decide whether the
+    // page came out of a typesetter or an OCR engine.
+    const lines: readonly PdfLine[] = Array.isArray(block.lines) && block.lines.length > 0 ? block.lines : [block];
+    for (const line of lines) {
+      if (typeof line.font === 'string' && line.font !== '' && !fonts.includes(line.font)) fonts.push(line.font);
+      if (typeof line.size === 'number' && line.size > 0 && !sizes.includes(line.size)) sizes.push(line.size);
+    }
+  }
+  sizes.sort((left, right) => left - right);
+  const verdict = (usable: boolean, reason: string | null): TextLayerAssessment => ({ usable, reason, fonts, sizes });
+
+  const significant = countSignificant(text);
+  if (significant < MIN_TEXT_CHARS) {
+    return verdict(false, `the text layer holds only ${significant} characters, below the ${MIN_TEXT_CHARS}-character floor`);
+  }
+  const synthetic = fonts.find(name => SYNTHETIC_FACE_RE.test(name));
+  if (synthetic !== undefined) {
+    return verdict(false, `the text layer is set in "${synthetic}", the synthetic font an OCR pass adds over a scan`);
+  }
+  if (fonts.length === 0) {
+    // No face named means the build cannot say what the letters are - not that
+    // they are good. Falling back to the image is the honest answer.
+    return verdict(false, 'the text layer names no font, so the extractor cannot vouch for it');
+  }
+  const stripped = String(text ?? '').replace(/\s+/g, '');
+  const unreadable = (stripped.match(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uE000-\uF8FF\uFFFD]/g) ?? []).length;
+  if (unreadable / stripped.length > UNREADABLE_CHAR_SHARE) {
+    return verdict(false, `${Math.round((unreadable / stripped.length) * 100)}% of the text layer is control or private-use characters`);
+  }
+  return verdict(true, null);
 }
 
 /**

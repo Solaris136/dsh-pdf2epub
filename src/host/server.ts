@@ -1,30 +1,23 @@
 /**
- * HTTP surface and job bookkeeping for the pdf2epub plugin: one POST that
- * starts a conversion, four GET readers (progress, two produced files, and any
- * EPUB on disk unpacked as JSON), and the module-level state table those
- * readers project from.
+ * Host entry for the pdf2epub plugin: the request contract the tool validates
+ * against, the conversion call that projects a pipeline result onto the tool's
+ * canonical value, and the one HTTP route left — `GET /epub`, which feeds the
+ * `.epub` document preview.
  *
- * Five host contracts shape this file (see docs/api-contracts.md §4, §5, §7):
- *  - A registered route is unauthenticated, so every entry point re-checks
+ * The panel's HTTP surface (a POST starter, `/state`, `/models`, `/book`,
+ * `/file`, and the job table they projected from) was deleted with the panel:
+ * conversion now happens inside a synchronous tool call, and a big book is
+ * batched by the `pdf2epub` skill rather than polled from a UI.
+ *
+ * Host contracts that still shape this file (see docs/api-contracts.md §4, §5, §7):
+ *  - A registered route is unauthenticated, so the route re-checks
  *    `ctx.connection.requestRejection` before it does anything else.
- *  - The webserver hands only GET/HEAD to a `resource`; a POST has to be the
- *    Node-style `handler`. The starter is therefore the one handler route and
- *    the four readers are resources.
- *  - A job is process-local. A registered route is unowned, so the `jobs`
- *    service — whose controller is bound to one agent — is not reachable from
- *    it; `ctx.jobs.start` therefore failed every real click with "no job
- *    controller serves this agent". {@link startConversionJob} mints its own
- *    id and drives the conversion against this module's own state table
- *    instead: it returns synchronously, the run settles the record, and a
- *    failure is folded into that record rather than escaping as an unhandled
- *    rejection that would take the process down.
- *  - The two file readers serve only the artifacts this plugin produced (see
- *    {@link producedArtifacts}); the suffix whitelist is a second gate, not the
- *    access decision, so a caller cannot read an arbitrary EPUB from disk.
- *  - `GET /epub` is the deliberate exception to that last rule: it unpacks any
- *    `.epub` the caller names, because opening a book the user already owns is
- *    the same trust level as DSH's own PDF preview. It is a read-only JSON
- *    projection with a fixed size cap, never a general file reader.
+ *  - The webserver hands only GET/HEAD to a `resource`; a POST would have to be
+ *    the Node-style `handler`. There is no POST any more.
+ *  - `GET /epub` deliberately unpacks any `.epub` the caller names, because
+ *    opening a book the user already owns is the same trust level as DSH's own
+ *    PDF preview. It is a read-only JSON projection with a fixed size cap, never
+ *    a general file reader.
  *  - That route also takes an optional `sessionId`. A caller holding a
  *    workspace-relative path — which is exactly what a click in the Sidebar
  *    produces, because a `dsh-resource://file/session/<sid>/<tail>` address
@@ -38,7 +31,6 @@
 
 import { unzipSync } from 'fflate'
 import type { UnzipFileInfo } from 'fflate'
-import { randomUUID } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -54,6 +46,7 @@ import type {
   PipelineResult,
   ResolvedConfig,
 } from '../types/plugin.js'
+import type { SkillHost } from './skill.js'
 
 /** Re-exported so a consumer can name the pipeline result through this module. */
 export type { PipelineResult }
@@ -117,7 +110,7 @@ export interface WorkingDirectoryService {
  * stay optional because a Host release may not serve them and every read of
  * them is guarded (`optionalService` / `hostService`).
  */
-export interface PluginContext {
+export interface PluginContext extends SkillHost {
   llm: LlmService
   attachments: AttachmentsService
   tools: ToolsService
@@ -133,55 +126,16 @@ export interface PluginContext {
 /* Route table and module state                                              */
 /* -------------------------------------------------------------------------- */
 
-/** The six exact route paths this plugin owns. */
-export const ROUTE_PATHS: Readonly<{
-  run: string
-  state: string
-  models: string
-  book: string
-  file: string
-  epub: string
-}> = Object.freeze({
-  run: '/dsh-pdf2epub/run',
-  state: '/dsh-pdf2epub/state',
-  models: '/dsh-pdf2epub/models',
-  book: '/dsh-pdf2epub/book',
-  file: '/dsh-pdf2epub/file',
+/**
+ * The one exact route path this plugin owns.
+ *
+ * The panel used to be served by five more (`/run`, `/state`, `/models`,
+ * `/book`, `/file`); with the panel retired the converter's only reader is the
+ * `.epub` document preview, which is what `GET /epub` feeds.
+ */
+export const ROUTE_PATHS: Readonly<{ epub: string }> = Object.freeze({
   epub: '/dsh-pdf2epub/epub',
 })
-
-/** The three artifact kinds {@link recordArtifacts} registers. */
-type ArtifactKind = 'epub' | 'report' | 'book'
-
-/** What one produced artifact kind is served with. */
-interface ArtifactMedia {
-  /** The suffix its files carry. */
-  readonly suffix: string
-  /** The content type its reader answers. */
-  readonly type: string
-}
-
-/**
- * What each produced artifact kind is served with: the suffix its files carry
- * and the content type its reader answers.
- */
-const ARTIFACT_MEDIA: Readonly<Record<ArtifactKind, ArtifactMedia>> = Object.freeze({
-  epub: Object.freeze({ suffix: '.epub', type: 'application/epub+zip' }),
-  report: Object.freeze({ suffix: '.report.json', type: 'application/json' }),
-  book: Object.freeze({ suffix: '.book.json', type: 'application/json' }),
-})
-
-/** Suffixes `GET /file` serves, derived from {@link ARTIFACT_MEDIA}. */
-const FILE_SUFFIXES = Object.freeze([ARTIFACT_MEDIA.epub.suffix, ARTIFACT_MEDIA.report.suffix])
-
-/** The one suffix `GET /book` serves: the JSON chapter list the reading view renders. */
-const BOOK_SUFFIXES = Object.freeze([ARTIFACT_MEDIA.book.suffix])
-
-/** Prefix every job id {@link startConversionJob} mints carries. */
-const JOB_ID_PREFIX = 'pdf2epub'
-
-/** Largest `POST /run` body accepted, in bytes. */
-const MAX_BODY_BYTES = 256 * 1024
 
 /** Largest `.epub` `GET /epub` will read from disk, in bytes. */
 const MAX_EPUB_BYTES = 64 * 1024 * 1024
@@ -210,48 +164,6 @@ const CONTENT_MEDIA_RE = /^(?:application\/xhtml\+xml|text\/html)$/
 
 /** Suffix used when a spine item declares no media type at all. */
 const CONTENT_SUFFIX_RE = /\.x?html?$/i
-
-/** Entries kept in {@link producedArtifacts} before the oldest is dropped. */
-const MAX_ARTIFACTS = 200
-
-/**
- * Job records kept in {@link states} before the oldest settled one is dropped.
- *
- * A settled record is only ever polled some more, so losing the oldest one costs
- * nothing — but nothing used to drop them, and a long-lived host that starts a
- * conversion per click grew the table without bound (review finding S5). Active
- * records are never evicted, so the table can pass the cap while more than this
- * many conversions run at once; it comes back under the cap as they settle.
- */
-const MAX_STATES = 50
-
-/** One entry of {@link producedArtifacts}. */
-interface ArtifactRecord {
-  kind: ArtifactKind
-  jobId: string
-}
-
-/**
- * Absolute paths of the files this plugin produced, oldest first.
- *
- * The two file readers refuse everything else: the routes are reachable from a
- * same-origin page, so "any absolute path whose suffix is whitelisted" would
- * hand out unrelated EPUBs and JSON reports on the machine. `jobId` records
- * provenance only — `'tool'` marks a conversion started from the model tool
- * rather than a background job, and no route reads it.
- */
-const producedArtifacts = new Map<string, ArtifactRecord>()
-
-/**
- * Live state of every started job, keyed by the id {@link startConversionJob}
- * minted.
- *
- * Module scope on purpose: `POST /run` writes here while `GET /state` reads
- * (the tool converts inline and keeps no state), and concurrent jobs stay
- * isolated by key. Settled entries are kept so a late poll still reads the
- * terminal state, under the {@link MAX_STATES} cap.
- */
-const states = new Map<string, JobState>()
 
 /* -------------------------------------------------------------------------- */
 /* Conversion                                                                */
@@ -328,7 +240,7 @@ const PIPELINE_URL = new URL('../pipeline.js', import.meta.url)
  * life of the process, so a release still has to be verified after restarting
  * the host.
  */
-const PIPELINE_API_VERSION = 3
+const PIPELINE_API_VERSION = 5
 
 /** Composed cache-bust stamp (`<mtime>-<PIPELINE_API_VERSION>`) the module below was loaded with; `undefined` until a load succeeds. */
 let pipelineVersion: string | undefined
@@ -497,6 +409,13 @@ export function parseSpec(input: unknown): ConversionSpec {
     if (typeof args.footnoteLinks !== 'boolean') throw new Error('pdf2epub: "footnoteLinks" must be a boolean')
     spec.footnoteLinks = args.footnoteLinks
   }
+  /* The text-layer path is on unless this is a literal false; the pipeline
+   * refuses the layer itself when it is an OCR overlay, names no font or holds
+   * unreadable characters (see `assessTextLayer`). */
+  if (args.textLayer !== undefined) {
+    if (typeof args.textLayer !== 'boolean') throw new Error('pdf2epub: "textLayer" must be a boolean')
+    spec.textLayer = args.textLayer
+  }
   if (args.force !== undefined) {
     if (typeof args.force !== 'boolean') throw new Error('pdf2epub: "force" must be a boolean')
     spec.force = args.force
@@ -605,673 +524,27 @@ async function finalizeConversion(result: PipelineResult | undefined): Promise<C
 }
 
 /* -------------------------------------------------------------------------- */
-/* Conversion runner                                                         */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Runs one conversion to its canonical value.
- *
- * Module-level and replaceable so `test/harness/host-check.mjs` can drive both
- * outcomes of the executor without a vision model: pass a function to
- * {@link setConversionRunner}, and pass nothing to put the real pipeline back.
- * Nothing else ever changes it, so the shipped path always calls
- * {@link convertToCanonical} — which imports `runConversion` from
- * `src/pipeline.ts` on first use.
- */
-export type ConversionRunner = (
-  ctx: PluginContext,
-  config: ResolvedConfig,
-  spec: ConversionSpec,
-  options: { onProgress?: (event: ProgressEvent) => void },
-) => Promise<unknown>
-
-/** The runner {@link startConversionJob} drives; the real pipeline unless a test replaced it. */
-let conversionRunner: ConversionRunner = convertToCanonical
-
-/**
- * Replace the conversion runner (test seam).
- *
- * @param runner - the replacement, or nothing to restore the real pipeline.
- */
-export function setConversionRunner(runner: ConversionRunner | null | undefined): void {
-  conversionRunner = typeof runner === 'function' ? runner : convertToCanonical
-}
-
-/* -------------------------------------------------------------------------- */
-/* Jobs                                                                      */
-/* -------------------------------------------------------------------------- */
-
-/** Job phases that never change again: a settled record is what a late poll reads. */
-const TERMINAL_PHASES = new Set<string>(['done', 'failed', 'cancelled'])
-
-/**
- * The public state projection of one job: exactly what `GET /state` answers.
- */
-export interface JobStateView {
-  jobId: string
-  phase: string
-  page: number
-  total: number
-  status: string
-  pageStatus: string | null
-  tokens: { input: number | null; output: number | null; total: number }
-  epubPath: string | null
-  reportPath: string | null
-  bookJsonPath: string | null
-  error: string | null
-  createdAt: number
-}
-
-/**
- * One mutable record in {@link states}: the projection plus the two internal
- * columns (`input`, `updatedAt`) no route reads.
- */
-interface JobState extends JobStateView {
-  input: string
-  updatedAt: number
-}
-
-/**
- * Whether one phase is settled.
- *
- * @param phase - job phase.
- * @returns true when nothing will move the record again.
- */
-function isTerminalPhase(phase: unknown): boolean {
-  return TERMINAL_PHASES.has(String(phase))
-}
-
-/**
- * Mint one job id.
- *
- * `randomUUID` rather than a counter: two routes starting a conversion in the
- * same tick must not collide, and the id is only ever an opaque key.
- *
- * @returns job id, `pdf2epub-<uuid>`.
- */
-function newJobId(): string {
-  return `${JOB_ID_PREFIX}-${randomUUID()}`
-}
-
-/**
- * Drop the oldest settled records until the table fits {@link MAX_STATES}.
- *
- * Insertion order is creation order, so the first matching keys are the oldest.
- * A running record is skipped — a poller may still be watching it — which means
- * the table can stay above the cap while more than that many conversions run,
- * and comes back under it as they settle.
- */
-function pruneStates(): void {
-  if (states.size <= MAX_STATES) return
-  for (const [jobId, state] of states) {
-    if (states.size <= MAX_STATES) return
-    if (isTerminalPhase(state.phase)) states.delete(jobId)
-  }
-}
-
-/**
- * Start one conversion and return at once.
- *
- * The record is written before this returns, so the `{ jobId }` a caller gets
- * back can be polled immediately. Everything after that point is asynchronous:
- * the conversion runs against this module's own state table — no `jobs` service
- * is involved, which is what makes the route work on an unowned HTTP request —
- * and its outcome is folded into that table by {@link executeJob}.
- *
- * A conversion problem is the job's outcome, never this call's error, so this
- * does not throw for one. The route still wraps it in a try/catch for the
- * runtime faults a `randomUUID` could raise.
- *
- * @param ctx - plugin context carrying `llm` and `attachments`.
- * @param config - normalized plugin configuration.
- * @param spec - validated spec (see {@link parseSpec}).
- * @returns id `GET /state` accepts.
- */
-export function startConversionJob(
-  ctx: PluginContext,
-  config: ResolvedConfig,
-  spec: ConversionSpec,
-): { jobId: string } {
-  const jobId = newJobId()
-  const state = createState(jobId, spec)
-  states.set(jobId, state)
-  pruneStates()
-  // Deliberately not awaited: the route answers with the id immediately, and
-  // `executeJob` handles its own failure. The extra catch is the last seatbelt —
-  // an unexpected throw in that error path must not become an unhandled
-  // rejection, which would take the host process down.
-  void executeJob(ctx, config, spec, state).catch(() => {})
-  return { jobId }
-}
-
-/**
- * Run one job to completion and fold its outcome into its record.
- *
- * @param ctx - plugin context carrying `llm` and `attachments`.
- * @param config - normalized plugin configuration.
- * @param spec - validated spec.
- * @param state - mutable record in {@link states}.
- * @returns resolves once the record is settled.
- */
-async function executeJob(
-  ctx: PluginContext,
-  config: ResolvedConfig,
-  spec: ConversionSpec,
-  state: JobState,
-): Promise<void> {
-  try {
-    const canonical = await conversionRunner(ctx, config, spec, {
-      onProgress: event => applyProgress(state, event),
-    })
-    settleCompleted(state, canonical)
-    // Only a conversion that returned its three files is registered; a failure
-    // throws before this line, exactly as the tool path does.
-    recordArtifacts(state.jobId, canonical as Partial<CanonicalConversion>)
-  } catch (error) {
-    settleFailed(state, error)
-  } finally {
-    pruneStates()
-  }
-}
-
-/**
- * Move one record to its successful terminal state.
- *
- * @param state - mutable record.
- * @param canonical - canonical conversion value (untrusted: the JS re-checks
- *   every field, and a replaced runner may return anything).
- */
-function settleCompleted(state: JobState, canonical: unknown): void {
-  const result = recordOf(canonical)
-  const tokens = recordOf(result.tokens)
-  const pages = wholeNumber(result.pages, state.total)
-  state.phase = 'done'
-  state.status = 'completed'
-  state.page = pages
-  state.total = pages
-  state.tokens = {
-    input: wholeNumber(tokens.input),
-    output: wholeNumber(tokens.output),
-    total: wholeNumber(tokens.total),
-  }
-  if (typeof result.epubPath === 'string') state.epubPath = result.epubPath
-  if (typeof result.reportPath === 'string') state.reportPath = result.reportPath
-  if (typeof result.bookJsonPath === 'string') state.bookJsonPath = result.bookJsonPath
-  state.error = null
-  state.updatedAt = Date.now()
-}
-
-/**
- * Move one record to its failed terminal state.
- *
- * The message is kept verbatim so the panel can show what the pipeline said (a
- * missing PDF, a model that takes no image, a refused write) instead of a
- * generic failure. Nothing is registered as an artifact.
- *
- * @param state - mutable record.
- * @param error - thrown value.
- */
-function settleFailed(state: JobState, error: unknown): void {
-  state.phase = 'failed'
-  state.status = 'failed'
-  state.error = errorMessage(error)
-  state.updatedAt = Date.now()
-}
-
-/**
- * Create the state record for one starting job.
- *
- * Written before `POST /run` answers, so the first poll already sees a queued
- * record under a running status. `pageStatus` is the last per-page verdict the
- * pipeline reported (`ok`, `cached`, `reviewed`, `degraded`); it is kept apart
- * from `status`, which is this layer's job lifecycle.
- *
- * @param jobId - id minted by {@link startConversionJob}.
- * @param spec - validated spec.
- * @returns mutable state record (internal columns included).
- */
-function createState(jobId: string, spec: ConversionSpec): JobState {
-  const now = Date.now()
-  return {
-    jobId: String(jobId),
-    input: spec.input,
-    phase: 'queued',
-    page: 0,
-    total: 0,
-    status: 'running',
-    pageStatus: null,
-    tokens: { input: null, output: null, total: 0 },
-    epubPath: null,
-    reportPath: null,
-    bookJsonPath: null,
-    error: null,
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
-/**
- * Fold one pipeline progress event into a job's state record.
- *
- * Phases are the pipeline's own (`start`, `page`, `assemble`, `done`) plus
- * `failed` from this layer. `tokens.total` is the pipeline's running count; the
- * input/output split only exists once the report is written.
- *
- * The event's own `status` is the page's verdict (`ok`, `cached`, `reviewed`,
- * `degraded`), not the job's, so it lands in `pageStatus`; `status` stays the
- * lifecycle value (`running` until {@link executeJob} settles it) and a reader
- * of `/state` never sees a page verdict standing in for it.
- *
- * A settled record is never moved again: a straggling event from a run that has
- * already failed must not reopen it.
- *
- * @param state - mutable state record.
- * @param event - progress event from `runConversion`.
- */
-function applyProgress(state: JobState, event: ProgressEvent): void {
-  if (isTerminalPhase(state.phase)) return
-  state.updatedAt = Date.now()
-  if (typeof event.status === 'string' && event.status !== '') state.pageStatus = event.status
-  const phase = event.phase
-  if (phase === 'start') {
-    state.phase = 'start'
-    state.total = wholeNumber(event.pages, state.total)
-    return
-  }
-  if (phase === 'page') {
-    state.phase = 'page'
-    state.page = wholeNumber(event.page, state.page)
-    /* The page event also carries the document's page count as `total`
-     * (`emit({ phase: 'page', ..., total: pdf.pageCount })` in `src/pipeline.ts`);
-     * `ConversionProgressEvent` does not name it yet, so it is read through this
-     * one local widening instead of a second event type. */
-    const total = (event as ConversionProgressEvent & { total?: number }).total
-    state.total = wholeNumber(total, state.total)
-    state.tokens = { ...state.tokens, total: wholeNumber(event.tokens, state.tokens.total) }
-    return
-  }
-  if (phase === 'assemble') {
-    state.phase = 'assemble'
-    return
-  }
-  if (phase === 'done') {
-    state.phase = 'done'
-    state.tokens = { ...state.tokens, total: wholeNumber(event.tokens, state.tokens.total) }
-    if (typeof event.epubPath === 'string') state.epubPath = event.epubPath
-    if (typeof event.reportPath === 'string') state.reportPath = event.reportPath
-  }
-}
-
-/**
- * The public state projection of one job.
- *
- * @param jobId - id returned by `POST /run`.
- * @returns projection, or `undefined` for an unknown id.
- */
-export function readJobState(jobId: string): JobStateView | undefined {
-  const state = states.get(String(jobId))
-  if (state === undefined) return undefined
-  return {
-    jobId: state.jobId,
-    phase: state.phase,
-    page: state.page,
-    total: state.total,
-    status: state.status,
-    pageStatus: state.pageStatus,
-    tokens: {
-      input: state.tokens.input,
-      output: state.tokens.output,
-      total: state.tokens.total,
-    },
-    epubPath: state.epubPath,
-    reportPath: state.reportPath,
-    bookJsonPath: state.bookJsonPath,
-    error: state.error,
-    createdAt: state.createdAt,
-  }
-}
-
-/**
- * How many job records the table holds (diagnostics and tests).
- *
- * `GET /state` answers for one id and cannot describe the table, so the cap
- * on it is observable only through this counter — it reports the bound
- * {@link pruneStates} enforces, nothing else.
- *
- * @returns live record count.
- */
-export function stateCount(): number {
-  return states.size
-}
-
-/* -------------------------------------------------------------------------- */
-/* Artifacts                                                                 */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Record the three files one successful conversion produced.
- *
- * This is the write side of {@link producedArtifacts}, used by both sources of
- * a conversion: the job runner passes its job id, the `pdf2epub` tool passes
- * `'tool'` once the call it awaited returned. A failed conversion throws before
- * reaching here, so nothing is registered for it.
- *
- * The cap counts ENTRIES, not conversions: at three entries per conversion the
- * oldest are dropped one at a time, so a partially evicted conversion can leave
- * its EPUB served while its report and sidecar are already gone. That is
- * deliberate — a long-lived host loses the ability to serve very old files,
- * never memory — but it means a registered path is not a durable handle.
- *
- * @param jobId - job id, or `'tool'` for a conversion started from the model tool. Kept for provenance; no route reads it.
- * @param canonical - canonical result.
- * @returns registered artifact count after the write.
- */
-export function recordArtifacts(jobId: string, canonical: Partial<CanonicalConversion>): number {
-  const produced: Array<[ArtifactKind, string | undefined]> = [
-    ['epub', canonical?.epubPath],
-    ['report', canonical?.reportPath],
-    ['book', canonical?.bookJsonPath],
-  ]
-  for (const [kind, target] of produced) {
-    if (typeof target === 'string' && target !== '') {
-      producedArtifacts.set(path.resolve(target), { kind, jobId: String(jobId) })
-    }
-  }
-  while (producedArtifacts.size > MAX_ARTIFACTS) {
-    const oldest = producedArtifacts.keys().next()
-    if (oldest.done === true) break
-    producedArtifacts.delete(oldest.value)
-  }
-  return producedArtifacts.size
-}
-
-/* -------------------------------------------------------------------------- */
 /* Routes                                                                    */
 /* -------------------------------------------------------------------------- */
 
 /**
- * One optional Host service, or `null` when this Host does not expose it.
+ * Register the `.epub` reader on the host webserver.
  *
- * `ctx.get()` is the reflective read: these two services are not in `inject`,
- * because a conversion that carries an explicit `model` needs neither, and a
- * missing service must not roll the plugin back.
+ * It is the plugin's only route now: the panel that used `/run`, `/state`,
+ * `/models`, `/book` and `/file` is retired, and the reading view is the one
+ * caller left. It returns a Fetch `Response`, and it checks `requestRejection`
+ * first because the webserver itself authenticates nothing.
  *
- * @param ctx - plugin context.
- * @param name - service name.
- * @returns the service, `null` when absent.
- */
-function optionalService(ctx: PluginContext, name: string): unknown {
-  try {
-    const service = ctx.get === undefined ? undefined : ctx.get(name)
-    return service === undefined || service === null ? null : service
-  } catch {
-    return null
-  }
-}
-
-/** One Host-service method, as this module is willing to call it. */
-type HostMethod = (...args: unknown[]) => unknown
-
-/**
- * The named method of one Host service, when that service really serves it.
- *
- * Keeps the JS's `typeof x.method === 'function'` guard while giving the call a
- * type, and returns a wrapper that calls the method **on its service**: the JS
- * always called `service.method(...)`, and a Host service is normally a class
- * instance whose methods read `this` (or a `#private` field). Storing the bare
- * function instead would detach it, and every such method would throw.
- */
-function methodOf(value: unknown, name: string): HostMethod | undefined {
-  const method = recordOf(value)[name]
-  if (typeof method !== 'function') return undefined
-  const call = method as HostMethod
-  return (...args: unknown[]): unknown => call.apply(value, args)
-}
-
-/**
- * The first non-empty string among the candidates.
- *
- * The registry types are structural, and a Host may publish a provider as `id`,
- * `provider` or `name`; reading all three keeps one release's naming drift from
- * emptying the dropdown.
- *
- * @param candidates - values to test in order.
- * @returns the first non-empty string, or `''`.
- */
-function firstString(...candidates: unknown[]): string {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
-  }
-  return ''
-}
-
-/** One model entry of {@link ModelCatalogGroup}, in the wire shape the panel parses. */
-export interface ModelCatalogModel {
-  id: string
-  name?: string
-  description?: string
-}
-
-/** One provider of the model catalogue. */
-export interface ModelCatalogGroup {
-  id: string
-  name: string
-  models: ModelCatalogModel[]
-}
-
-/**
- * Build catalogue groups from the `llm` registry.
- *
- * The second choice after `sessionController.modelCatalog()`, and the same
- * providers one level down: `listProviders()` plus `listModels()` is what this
- * profile can route *now*. A provider that refuses to list its models is skipped
- * instead of failing the whole catalogue.
- *
- * The service itself is passed in rather than detached methods, so both calls
- * run with the service as their receiver (see {@link methodOf}); `listModels`
- * stays optional and is still read per provider, as it was in the JS.
- *
- * @param llm - the `llm` service.
- * @returns catalogue groups.
- */
-async function catalogFromProviders(llm: unknown): Promise<ModelCatalogGroup[]> {
-  const listProviders = methodOf(llm, 'listProviders')
-  if (listProviders === undefined) return []
-  const providers = await listProviders()
-  const groups: ModelCatalogGroup[] = []
-  for (const info of entriesOf(providers)) {
-    if (info === null || typeof info !== 'object') continue
-    const provider = recordOf(info)
-    const id = firstString(provider.id, provider.provider, provider.name)
-    if (id === '') continue
-    let listed: unknown = []
-    try {
-      const listModels = methodOf(llm, 'listModels')
-      listed = listModels === undefined ? [] : await listModels(id)
-    } catch {
-      listed = []
-    }
-    const models: ModelCatalogModel[] = []
-    for (const model of entriesOf(listed)) {
-      if (model === null || typeof model !== 'object') continue
-      const fields = recordOf(model)
-      const modelId = firstString(fields.id, fields.model, fields.name)
-      if (modelId === '') continue
-      const entry: ModelCatalogModel = { id: modelId }
-      const name = firstString(fields.name, fields.displayName)
-      if (name !== '' && name !== modelId) entry.name = name
-      const description = firstString(fields.description)
-      if (description !== '') entry.description = description
-      models.push(entry)
-    }
-    if (models.length === 0) continue
-    groups.push({ id, name: firstString(provider.name, provider.displayName, id), models })
-  }
-  return groups
-}
-
-/**
- * The profile's model catalogue, in the wire shape the panel already parses.
- *
- * `sessionController.modelCatalog()` is the built-in model picker's own source
- * (`dsh-api-session-controller`): `{ default, groups, failures }`, where
- * `groups[].id` is the provider id — exactly what `client.js`'s
- * `readModelCatalog` reads — so a catalogue with groups is passed through
- * untouched. An empty or failing answer falls through to the `llm` registry,
- * which carries the same providers one level down.
- *
- * The panel cannot reach the generated `ctx.remote.session` namespace from a
- * hand-written bundle, which is why the Host serves the catalogue here instead.
- *
- * @param ctx - plugin context.
- * @returns wire `ModelCatalog`.
- * @throws {Error} when no source can name a single model, carrying every reason.
- */
-async function readModelCatalog(ctx: PluginContext): Promise<Record<string, unknown>> {
-  const notes: string[] = []
-
-  const controller = optionalService(ctx, 'sessionController')
-  const modelCatalog = methodOf(controller, 'modelCatalog')
-  if (modelCatalog !== undefined) {
-    try {
-      const catalog = recordOf(await modelCatalog())
-      if (Array.isArray(catalog.groups) && catalog.groups.length > 0) {
-        return catalog
-      }
-      notes.push('sessionController.modelCatalog() listed no group')
-    } catch (error) {
-      notes.push(`sessionController.modelCatalog() failed: ${errorMessage(error)}`)
-    }
-  } else {
-    notes.push('this Host exposes no sessionController.modelCatalog()')
-  }
-
-  const llm = optionalService(ctx, 'llm')
-  if (methodOf(llm, 'listProviders') !== undefined) {
-    try {
-      const groups = await catalogFromProviders(llm)
-      if (groups.length > 0) return { default: null, groups, failures: [] }
-      notes.push('llm.listProviders() listed no model')
-    } catch (error) {
-      notes.push(`llm.listProviders() failed: ${errorMessage(error)}`)
-    }
-  } else {
-    notes.push('this Host exposes no llm.listProviders()')
-  }
-
-  throw new Error(notes.join('; '))
-}
-
-/**
- * Register the six exact routes on the host webserver.
- *
- * Every route answers through one of two response styles, picked by the
- * webserver's own dispatch rule: the five readers are resources returning a
- * Fetch `Response`, the starter is a Node handler writing to `res` (a POST never
- * reaches a resource). Both fences check `requestRejection` first, because the
- * webserver itself authenticates nothing.
- *
- * `GET /models` answers the panel's 「模型」 dropdown with the profile's model
- * catalogue (see {@link readModelCatalog}); it is the one reader that carries no
- * job or path, because its caller is the panel's own mount.
- *
- * The two produced-file readers add two gates after the fence: the path must be
- * in {@link producedArtifacts} (otherwise 404, which reveals nothing), and it
- * must carry the suffix that reader serves. `GET /epub` skips the registry on
- * purpose and gates on the `.epub` suffix, the 64 MiB cap and the archive's own
- * structure instead. It alone also accepts `sessionId`, because its caller is
- * the reading view and holds a workspace-relative path rather than an absolute
+ * It gates on the `.epub` suffix, the 64 MiB cap and the archive's own structure
+ * rather than on a registry of produced files, and it accepts `sessionId`
+ * because its caller holds a workspace-relative path rather than an absolute
  * one; see {@link resolveEpubPath}.
  *
- * @param ctx - plugin context carrying `webServer`, `connection`, `llm`, `attachments`.
+ * @param ctx - plugin context carrying `webServer` and `connection`.
  * @param config - normalized plugin configuration.
  */
 export function registerRoutes(ctx: PluginContext, config: ResolvedConfig): void {
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTE_PATHS.state,
-    resource: async (request: Request) => {
-      const rejection = ctx.connection.requestRejection(request)
-      if (rejection !== undefined) return new Response('forbidden', { status: 403 })
-      const url = requestUrl(request)
-      if (url === undefined) return jsonResponse(400, { error: 'malformed request URL' })
-      const jobId = url.searchParams.get('jobId')
-      if (jobId === null || jobId === '') return jsonResponse(400, { error: 'jobId is required' })
-      const state = readJobState(jobId)
-      if (state === undefined) return jsonResponse(404, { error: 'unknown job', jobId })
-      return jsonResponse(200, state)
-    },
-  }), `pdf2epub: GET ${ROUTE_PATHS.state}`)
-
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTE_PATHS.models,
-    resource: async (request: Request) => {
-      const rejection = ctx.connection.requestRejection(request)
-      if (rejection !== undefined) return new Response('forbidden', { status: 403 })
-      try {
-        return jsonResponse(200, await readModelCatalog(ctx))
-      } catch (error) {
-        // A catalogue is optional: the panel keeps the free-text control and
-        // says why, so a Host without either service degrades instead of failing.
-        return jsonResponse(503, { error: errorMessage(error) })
-      }
-    },
-  }), `pdf2epub: GET ${ROUTE_PATHS.models}`)
-
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTE_PATHS.book,
-    resource: async (request: Request) => {
-      const rejection = ctx.connection.requestRejection(request)
-      if (rejection !== undefined) return new Response('forbidden', { status: 403 })
-      const url = requestUrl(request)
-      if (url === undefined) return jsonResponse(400, { error: 'malformed request URL' })
-      const resolved = resolveRequestPath(url.searchParams.get('path'))
-      if (resolved.path === undefined) return jsonResponse(400, { error: resolved.error })
-      // The registry decides what exists; an unknown path is simply not found.
-      const artifact = producedArtifacts.get(resolved.path)
-      if (artifact === undefined) return jsonResponse(404, { error: 'not found', path: resolved.path })
-      // Second gate: this route serves the book sidecar and nothing else.
-      const media = ARTIFACT_MEDIA.book
-      if (artifact.kind !== 'book' || !resolved.path.endsWith(media.suffix)) {
-        return jsonResponse(400, { error: `path must end with ${BOOK_SUFFIXES.join(' or ')}` })
-      }
-      const text = await readOrUndefined(resolved.path, 'utf8')
-      if (text === undefined) return jsonResponse(404, { error: 'not found', path: resolved.path })
-      return new Response(text, { status: 200, headers: { 'content-type': media.type } })
-    },
-  }), `pdf2epub: GET ${ROUTE_PATHS.book}`)
-
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTE_PATHS.file,
-    resource: async (request: Request) => {
-      const rejection = ctx.connection.requestRejection(request)
-      if (rejection !== undefined) return new Response('forbidden', { status: 403 })
-      const url = requestUrl(request)
-      if (url === undefined) return jsonResponse(400, { error: 'malformed request URL' })
-      const resolved = resolveRequestPath(url.searchParams.get('path'))
-      if (resolved.path === undefined) return jsonResponse(400, { error: resolved.error })
-      // The registry decides what exists; an unknown path is simply not found.
-      const artifact = producedArtifacts.get(resolved.path)
-      if (artifact === undefined) return jsonResponse(404, { error: 'not found', path: resolved.path })
-      // Second gate: this route serves the EPUB and the report, never the book sidecar.
-      /* Widened on purpose: `kind` is one of the three keys, but the guard below
-       * is the JS's second gate and must stay readable as one. */
-      const media: ArtifactMedia | undefined = ARTIFACT_MEDIA[artifact.kind]
-      if (media === undefined || artifact.kind === 'book' || !resolved.path.endsWith(media.suffix)) {
-        return jsonResponse(400, { error: `path must end with ${FILE_SUFFIXES.join(' or ')}` })
-      }
-      const bytes = await readOrUndefined(resolved.path)
-      if (bytes === undefined) return jsonResponse(404, { error: 'not found', path: resolved.path })
-      return new Response(responseBody(bytes), {
-        status: 200,
-        headers: { 'content-type': media.type, 'content-length': String(bytes.byteLength) },
-      })
-    },
-  }), `pdf2epub: GET ${ROUTE_PATHS.file}`)
-
+  void config
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATHS.epub,
@@ -1300,45 +573,6 @@ export function registerRoutes(ctx: PluginContext, config: ResolvedConfig): void
     },
   }), `pdf2epub: GET ${ROUTE_PATHS.epub}`)
 
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTE_PATHS.run,
-    handler: async (request: IncomingMessage, response: ServerResponse) => {
-      const rejection = ctx.connection.requestRejection(request)
-      if (rejection !== undefined) {
-        // A Node handler cannot return a Fetch Response, so the fence writes it.
-        response.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
-        response.end('forbidden')
-        return
-      }
-      if (request.method !== 'POST') {
-        sendNodeJson(response, 405, { error: 'use POST' }, { allow: 'POST' })
-        return
-      }
-      let spec: ConversionSpec
-      try {
-        spec = parseSpec(await readJsonBody(request))
-      } catch (error) {
-        sendNodeJson(response, 400, { error: errorMessage(error) })
-        return
-      }
-      try {
-        // Refuse synchronously, so an unconfigured install is told why at the
-        // click rather than through a job that fails on its first tick.
-        requireModelRoute(config, spec)
-      } catch (error) {
-        sendNodeJson(response, 400, { error: errorMessage(error) })
-        return
-      }
-      try {
-        // The executor answers with the id and finishes on its own; a conversion
-        // that goes wrong is written to the state table, not reported here.
-        sendNodeJson(response, 200, startConversionJob(ctx, config, spec))
-      } catch (error) {
-        sendNodeJson(response, 500, { error: `cannot start a pdf2epub job: ${errorMessage(error)}` })
-      }
-    },
-  }), `pdf2epub: POST ${ROUTE_PATHS.run}`)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2229,21 +1463,6 @@ function parseEpubArchive(bytes: Uint8Array, filePath: string): EpubProjection {
 /* Request / response plumbing                                               */
 /* -------------------------------------------------------------------------- */
 
-/**
- * One byte array as a Fetch response body.
- *
- * WHY THE ASSERTION: TypeScript 5.7 typed `Uint8Array` over `ArrayBufferLike`,
- * while DOM's `BodyInit` names only an `ArrayBuffer`-backed view. Every array
- * handed over here comes from `readFile`, never from a `SharedArrayBuffer`, so
- * the narrowing is sound — and copying each file into a fresh view just to
- * satisfy the type would add an allocation per request.
- *
- * @param bytes - file bytes.
- * @returns the same bytes, as a body `Response` accepts.
- */
-function responseBody(bytes: Uint8Array): BodyInit {
-  return bytes as unknown as BodyInit
-}
 
 /**
  * Build a JSON Fetch response.
@@ -2260,29 +1479,6 @@ function jsonResponse(status: number, body: unknown): Response {
 }
 
 /**
- * Write a JSON response to a Node `ServerResponse`.
- *
- * @param response - Node response.
- * @param status - HTTP status.
- * @param body - JSON-serializable body.
- * @param headers - extra headers (for example `allow`).
- */
-function sendNodeJson(
-  response: ServerResponse,
-  status: number,
-  body: unknown,
-  headers: Record<string, string> = {},
-): void {
-  const text = JSON.stringify(body)
-  response.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(Buffer.byteLength(text)),
-    ...headers,
-  })
-  response.end(text)
-}
-
-/**
  * Parse the request URL the webserver handed over.
  *
  * @param request - Fetch request built by the webserver.
@@ -2295,59 +1491,32 @@ function requestUrl(request: Request): URL | undefined {
     return undefined
   }
 }
-
-/**
- * Read and parse one JSON request body.
- *
- * @param request - Node request stream.
- * @returns parsed body.
- * @throws {Error} when the body is oversized, empty or not JSON.
- */
-async function readJsonBody(request: AsyncIterable<Uint8Array>): Promise<unknown> {
-  const chunks: Uint8Array[] = []
-  let size = 0
-  for await (const chunk of request) {
-    size += chunk.length
-    if (size > MAX_BODY_BYTES) throw new Error(`request body exceeds ${MAX_BODY_BYTES} bytes`)
-    chunks.push(chunk)
-  }
-  const text = Buffer.concat(chunks).toString('utf8')
-  if (text.trim() === '') throw new Error('request body must be JSON')
-  try {
-    return JSON.parse(text)
-  } catch (error) {
-    throw new Error(`request body is not valid JSON: ${errorMessage(error)}`)
-  }
-}
-
-/** One `?path=` value resolved to the key the artifact registry uses, or why not. */
-type PathResolution = { path: string; error?: undefined } | { path?: undefined; error: string }
-
-/**
- * Validate one `?path=` value and resolve it to the key the registry uses.
- *
- * Only shape is checked here — a non-empty string without `..` that resolves to
- * an absolute path. Whether the file may be served is each route's own
- * decision: the artifact registry's for `/book` and `/file`, and the `.epub`
- * suffix plus the size cap for `/epub`.
- *
- * `/epub` does not use this directly any more: it may receive a Session-relative
- * path and has to root it somewhere, which is what {@link resolveEpubPath} adds.
- *
- * @param raw - query value.
- * @returns resolved absolute path, or the reason the value is unusable.
- */
-function resolveRequestPath(raw: string | null): PathResolution {
-  if (typeof raw !== 'string' || raw === '') return { error: 'path is required' }
-  if (raw.includes('..')) return { error: 'path must not contain ".."' }
-  const resolved = path.resolve(raw)
-  if (!path.isAbsolute(resolved)) return { error: 'path must be absolute' }
-  return { path: resolved }
-}
-
 /* -------------------------------------------------------------------------- */
 /* Session working directories                                               */
 /* -------------------------------------------------------------------------- */
+
+/** One Host-service method, as this module is willing to call it. */
+type HostMethod = (...args: unknown[]) => unknown
+
+/**
+ * The named method of one Host service, when that service really serves it.
+ *
+ * Keeps the JS's `typeof x.method === 'function'` guard while giving the call a
+ * type, and returns a wrapper that calls the method **on its service**: the JS
+ * always called `service.method(...)`, and a Host service is normally a class
+ * instance whose methods read `this` (or a `#private` field). Storing the bare
+ * function instead would detach it, and every such method would throw.
+ *
+ * @param value - candidate service (usually from {@link hostService}).
+ * @param name - method name.
+ * @returns a bound caller, or undefined when the method is not a function.
+ */
+function methodOf(value: unknown, name: string): HostMethod | undefined {
+  const method = recordOf(value)[name]
+  if (typeof method !== 'function') return undefined
+  const call = method as HostMethod
+  return (...args: unknown[]): unknown => call.apply(value, args)
+}
 
 /**
  * Read one Host service without assuming it is there.
@@ -2535,23 +1704,6 @@ function resolveEpubPath(
   return { path: target }
 }
 
-/**
- * Read a file, treating every failure as "not there".
- *
- * @param target - absolute path.
- * @param encoding - omit for bytes.
- * @returns contents, or `undefined` when unreadable.
- */
-async function readOrUndefined(target: string): Promise<Uint8Array | undefined>
-async function readOrUndefined(target: string, encoding: 'utf8'): Promise<string | undefined>
-async function readOrUndefined(target: string, encoding?: 'utf8'): Promise<string | Uint8Array | undefined> {
-  try {
-    return encoding === undefined ? await readFile(target) : await readFile(target, encoding)
-  } catch {
-    return undefined
-  }
-}
-
 /* -------------------------------------------------------------------------- */
 /* Small shared helpers                                                      */
 /* -------------------------------------------------------------------------- */
@@ -2570,18 +1722,6 @@ function recordOf(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
 }
 
-/**
- * The elements of one untrusted array value.
- *
- * `Array.isArray()` narrows `unknown` to `any[]`, which would drag `any` into
- * every loop over a registry or a report; this keeps the elements `unknown`.
- *
- * @param value - untrusted value.
- * @returns the elements, or `[]` when the value is not an array.
- */
-function entriesOf(value: unknown): unknown[] {
-  return Array.isArray(value) ? (value as unknown[]) : []
-}
 
 /**
  * Coerce a value to a whole non-negative number.

@@ -24,6 +24,7 @@
     "dist",
     "cordis.patch.yml",
     "locale/*.json",
+    "skills",
     "docs",
     "icon.svg",
     "NOTICE"
@@ -35,7 +36,7 @@
     "pretest": "npm run build && npm run build:test",
     "test": "node dist-test/src/pdf/smoke.mjs && node dist-test/src/model/test.mjs && node dist-test/src/epub/test.mjs && node dist-test/src/epub/hardening.test.mjs && node dist-test/test/e2e.mjs",
     "pretest:harness": "npm run build && npm run build:test",
-    "test:harness": "node dist-test/test/harness/host-check.mjs && node dist-test/test/harness/epub-route-check.mjs && node dist-test/test/harness/client-check.mjs && node dist-test/test/harness/locale-check.mjs && node dist-test/test/harness/preview-check.mjs && node dist-test/test/harness/route-path.mjs && node dist-test/test/harness/security-check.mjs && node dist-test/test/harness/model-select-check.mjs && node dist-test/test/harness/picker-check.mjs",
+    "test:harness": "node dist-test/test/harness/host-check.mjs && node dist-test/test/harness/epub-route-check.mjs && node dist-test/test/harness/client-check.mjs && node dist-test/test/harness/locale-check.mjs && node dist-test/test/harness/preview-check.mjs && node dist-test/test/harness/route-path.mjs && node dist-test/test/harness/security-check.mjs",
     "check:syntax": "npm run build && npm run build:test && node dist-test/test/ci/check-static.mjs",
     "check:package": "npm run build && npm run build:test && node dist-test/test/ci/check-package.mjs",
     "check": "npm run check:syntax && npm run check:package",

@@ -32,6 +32,11 @@ export interface ResolvedConfig {
   footnotePlacement: FootnotePlacement
   /** Link footnote markers to their notes (and back) in `chapter` mode. */
   footnoteLinks: boolean
+  /**
+   * Read a page from its PDF text layer instead of its image when the layer
+   * holds the book's own text. Off forces every page through the image path.
+   */
+  textLayer: boolean
   /** Output directory; absent means "beside the PDF". */
   outputDir?: string
 }
@@ -80,6 +85,13 @@ export interface ConversionSpec {
   footnotePlacement?: FootnotePlacement
   /** Link footnote markers to their notes (and back). */
   footnoteLinks?: boolean
+  /**
+   * Transcribe pages that carry their own text layer from that text, without
+   * rendering or uploading the page image. Defaults to on; `false` forces the
+   * image path, which is the escape hatch for a book whose layer is wrong in
+   * ways the automatic check cannot see (a bad OCR layer that reads plausibly).
+   */
+  textLayer?: boolean
   /** Ignore the per-page disk cache and transcribe every selected page again. */
   force?: boolean
   /** ISO 8601 modification timestamp for `dcterms:modified` (pipeline detail). */

@@ -303,9 +303,9 @@ if (app.previewRegistrations.length === 0) {
     assert.equal(body.options.key, spec.id, 'the body key must equal the renderer id')
     assert.equal(typeof body.component, 'function')
     assert.ok(app.injections.includes('sidebar.right.tab.document'), 'the body must go through slots.inject')
-    // The panel pair is untouched: two slot registrations, same ids as before.
-    assert.deepEqual(app.injections, ['main', 'sidebar.panellist', 'sidebar.right.tab.document'])
-    assert.equal(app.registrations.filter(entry => entry.options.name === 'main').length, 1)
+    // The panel is retired: the reader body is the ONLY slot this bundle mounts.
+    assert.deepEqual(app.injections, ['sidebar.right.tab.document'])
+    assert.equal(app.registrations.filter(entry => entry.options.name === 'main').length, 0)
   })
 
   check('2. the renderer claims the "epub" extension', () => {
@@ -571,7 +571,9 @@ check('8. a body without any path shows the missing-path state, no request', () 
 check('9. client-check and locale-check still pass', () => {
   const clientOut = execFileSync(process.execPath, [path.join(HARNESS, 'client-check.mjs')], { encoding: 'utf8' })
   assert.equal((clientOut.match(/FAIL/g) ?? []).length, 0, `client-check reported a failure:\n${clientOut}`)
-  assert.match(clientOut, /PASS 16\./, 'client-check must reach its 16th assertion')
+  // The panel is retired, so the client check is a loader + reader-registration
+  // check now; `CLIENT OK` is its verdict, and the six checks are its shape.
+  assert.match(clientOut, /CLIENT OK \(6 checks\)/, `client-check changed shape:\n${clientOut}`)
   const localeOut = execFileSync(process.execPath, [path.join(HARNESS, 'locale-check.mjs')], { encoding: 'utf8' })
   assert.equal((localeOut.match(/FAIL/g) ?? []).length, 0, `locale-check reported a failure:\n${localeOut}`)
   assert.match(localeOut, /LOCALE OK/)
@@ -637,7 +639,7 @@ const report = [
   `route: GET /dsh-pdf2epub/epub?sessionId=<sid>&path=<encoded path> (relative tails resolved by the Host)`,
   `scope: .p2e-book (h1/p prefixed, @media recursed, @font-face verbatim)`,
   `images: ../ resolved against chapters[].href, data URLs inlined, unknown src dropped`,
-  `existing checks: client-check 16/16, locale-check 5/5`,
+  `existing checks: client-check 6/6, locale-check 4/4`,
 ]
 process.stdout.write(`${results.join('\n')}\n${report.join('\n')}\nPREVIEW OK (${total} checks${skipped === 0 ? '' : `, ${skipped} skipped`})\n`)
 

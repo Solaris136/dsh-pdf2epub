@@ -58,7 +58,7 @@ LTS 线，Windows 只跑 24 是因为 Windows 相关代码（路径折叠、平�
 
 ## 4. `test` 检查什么
 
-`npm test`（5 套：PDF 冒烟 + 逻辑 + EPUB + 加固 + e2e）与 `npm run test:harness`（9 套），断言数见 README 的
+`npm test`（6 套：PDF 冒烟 + 逻辑 + EPUB + 加固 + 页服务 + 旧 pipeline e2e）与 `npm run test:harness`（7 套），断言数见 README 的
 「测试」一节。`test` job 里 `npm run test:harness` 会因为 `pretest:harness` 再构建一次（`npm test` 的 `pretest`
 刚构建过，这次是冗余的）——保留它是为了让这条命令在干净克隆上单独跑也成立。两套命令与本地开发完全一致，
 CI 不做任何裁剪——唯一的环境差异是浏览器层：
@@ -72,7 +72,7 @@ CI 不做任何裁剪——唯一的环境差异是浏览器层：
   Chrome/Edge `.app`。
 - 找不到时本地默认**跳过**该层（打印 SKIP，断言数变少，退出码仍为 0）。
 - CI 设置 `PDF2EPUB_REQUIRE_BROWSER=1`，找不到浏览器直接**失败**，避免这一层悄悄从门禁里消失。
-  GitHub 托管镜像自带 Chrome（Linux）与 Edge（Windows），所以矩阵里两个平台都能跑满 76 条断言。
+  GitHub 托管镜像自带 Chrome（Linux）与 Edge（Windows），所以矩阵里两个平台都能跑满 75 条断言。
 - 本机验证这一层：`npm run build && npm run build:test && PDF2EPUB_REQUIRE_BROWSER=1 node dist-test/test/harness/security-check.mjs`。
 
 ## 5. 分支保护（合并门禁）

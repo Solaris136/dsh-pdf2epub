@@ -1,14 +1,14 @@
 /**
- * Self-test for the pdf2epub Host entry (`index.js` + `src/host/server.js`).
+ * Self-test for the dsh-pdf2epub Host entry (`index.js` + `src/host/server.js`).
  *
- * What is left of the Host surface is the model tool `pdf2epub`, the bundled
- * skill, and one route — `GET /dsh-pdf2epub/epub`, which feeds the `.epub`
- * document preview. The sidebar panel and the five routes it polled are retired,
- * so this file pins the *absence* of those routes as well.
+ * What is left of the Host surface is the five `pdf2epub_*` page-service tools,
+ * the bundled skill, and one route — `GET /dsh-pdf2epub/epub`, which feeds the
+ * `.epub` document preview. The sidebar panel and the five routes it polled are
+ * retired, so this file pins the *absence* of those routes as well.
  *
  * No Host process and no model call: the fake context records what `apply`
- * registers, and the tool's executor is driven with a PDF that does not exist so
- * the pipeline fails before it ever asks for a vision model.
+ * registers, and `begin` is driven with a PDF that does not exist so the service
+ * fails before it ever reads a page.
  *
  * Usage: node test/harness/host-check.mjs
  */
@@ -147,10 +147,7 @@ const plugin = await import(pathToFileURL(path.join(ROOT, 'dist', 'index.js')).h
 
 const CONFIG = {
   primaryModel: 'test-provider/test-vision',
-  reviewModels: [],
   dpi: 150,
-  maxTokens: 4000,
-  concurrency: 4,
   splitLevel: 2,
   language: 'zh-CN',
   footnotePlacement: 'chapter',
@@ -167,25 +164,29 @@ console.log(`jobs       : ${'jobs' in ctx ? 'present in the fake context' : 'abs
 console.log(`effects    : ${recorded.labels.length} — ${recorded.labels.join(' | ')}`)
 console.log('')
 
-/* 1. the tool ------------------------------------------------------------- */
+/* 1. the tools ------------------------------------------------------------ */
 
-assert.equal(recorded.tools.length, 1, 'tools.register must be called exactly once')
-const tool = recorded.tools[0]
-assert.equal(tool.name, 'pdf2epub')
-ok('1  tools.register called once, tool name is pdf2epub')
+const TOOL_NAMES = ['pdf2epub_begin', 'pdf2epub_status', 'pdf2epub_page', 'pdf2epub_submit', 'pdf2epub_assemble']
+assert.equal(recorded.tools.length, TOOL_NAMES.length, 'the page service must register five tools')
+assert.deepEqual(recorded.tools.map(tool => tool.name), TOOL_NAMES)
+ok('1  five page-service tools register', TOOL_NAMES.join(', '))
 
-const paramKeys = Object.keys(tool.parameters.properties)
-assert.deepEqual(paramKeys, ['input', 'outputDir', 'model', 'reviewModels', 'dpi', 'maxTokens', 'concurrency', 'splitLevel', 'footnotePlacement', 'footnoteLinks', 'textLayer', 'pages', 'excludePages', 'cover', 'title', 'author', 'publisher', 'force'])
-assert.deepEqual(tool.parameters.required, ['input'])
-ok('1b tool parameters match the contract', paramKeys.join(', '))
+const byName = new Map(recorded.tools.map(tool => [tool.name, tool]))
+assert.deepEqual(byName.get('pdf2epub_begin').parameters.required, ['input'])
+assert.deepEqual(byName.get('pdf2epub_status').parameters.required, ['runId'])
+assert.deepEqual(byName.get('pdf2epub_page').parameters.required, ['runId', 'page'])
+assert.deepEqual(byName.get('pdf2epub_submit').parameters.required, ['runId', 'page', 'blocks'])
+assert.deepEqual(byName.get('pdf2epub_assemble').parameters.required, ['runId'])
+ok('1b tool parameter requirements match the contract')
 
-assert.deepEqual(tool.output.schema.required, ['ok', 'epubPath', 'reportPath', 'bookJsonPath', 'pages', 'chapters', 'tokens', 'degradedPages'])
-assert.ok(Object.keys(tool.output.schema.properties).length === 8)
-ok('1c tool output.schema declares the canonical keys', tool.output.schema.required.join(', '))
+assert.deepEqual(byName.get('pdf2epub_assemble').output.schema.required, ['ok'])
+assert.ok(byName.get('pdf2epub_begin').output.schema.required.includes('runId'))
+assert.ok(byName.get('pdf2epub_page').output.schema.required.includes('mode'))
+ok('1c each tool declares the canonical keys its caller reads')
 
 /* 1d. the bundled skill --------------------------------------------------- */
 /* A package's `skills/` folder is not auto-discovered: the plugin has to mount
- * a provider, and the batching workflow the agent loads lives behind it. */
+ * a provider, and the scheduling workflow the agent loads lives behind it. */
 assert.equal(recorded.skillProviders.length, 1, 'exactly one bundled skill provider must be registered')
 const skillProvider = recorded.skillProviders[0]()
 const skillList = await skillProvider.list()
@@ -195,7 +196,7 @@ assert.equal(skillList[0].provider, 'dsh-pdf2epub', 'the provider id must be the
 assert.equal(skillList[0].source, 'bundled')
 assert.ok(skillList[0].description.length > 20, 'the skill must carry a description from its front matter')
 const skillRecord = await skillProvider.get()
-assert.ok(skillRecord.content.includes('分批'), 'the body must be the workflow, front matter stripped')
+assert.ok(skillRecord.content.includes('pdf2epub_begin'), 'the body must name the page-service protocol')
 assert.ok(!skillRecord.content.startsWith('---'), 'front matter must not leak into the body')
 ok('1d bundled skill mounts and reads', `${skillList[0].name} — ${skillList[0].description.slice(0, 60)}…`)
 
@@ -207,8 +208,9 @@ const SUBSET_TYPES = ['object', 'array', 'string', 'number', 'integer', 'boolean
 function assertSubsetSchema(node, at) {
   assert.ok(node !== null && typeof node === 'object' && !Array.isArray(node), `${at} must be a schema object`)
   for (const key of Object.keys(node)) assert.ok(SUBSET_KEYWORDS.has(key), `${at}.${key} is outside the host's schema subset`)
-  assert.ok('type' in node, `${at} must declare a type`)
-  assert.ok(SUBSET_TYPES.includes(node.type), `${at}.type is not a supported type`)
+  // A node is either typed or a `oneOf` union; the host accepts both.
+  if (!('type' in node) && !('oneOf' in node)) assert.fail(`${at} must declare a type or a oneOf`)
+  if ('type' in node) assert.ok(SUBSET_TYPES.includes(node.type), `${at}.type is not a supported type`)
   if ('required' in node) {
     assert.ok(Array.isArray(node.required) && node.required.every(entry => typeof entry === 'string'), `${at}.required must be a string array`)
     for (const key of node.required) assert.ok(Object.hasOwn(node.properties ?? {}, key), `${at}.required names undeclared "${key}"`)
@@ -216,17 +218,26 @@ function assertSubsetSchema(node, at) {
   if ('additionalProperties' in node) assert.ok(typeof node.additionalProperties === 'boolean')
   for (const [key, child] of Object.entries(node.properties ?? {})) assertSubsetSchema(child, `${at}.properties.${key}`)
   if ('items' in node) assertSubsetSchema(node.items, `${at}.items`)
+  if ('oneOf' in node) {
+    assert.ok(Array.isArray(node.oneOf) && node.oneOf.length >= 2, `${at}.oneOf needs at least two branches`)
+    for (const [index, child] of node.oneOf.entries()) assertSubsetSchema(child, `${at}.oneOf[${index}]`)
+  }
 }
-assertSubsetSchema(tool.output.schema, 'output.schema')
-ok('1e output.schema stays inside the host-enforced JSON Schema subset')
+for (const tool of recorded.tools) assertSubsetSchema(tool.output.schema, `${tool.name}.output.schema`)
+ok('1e every output.schema stays inside the host-enforced JSON Schema subset')
 
-await assert.rejects(() => tool.execute({}, {}), /"input"/)
-ok('1f tool execute validates its arguments')
+await assert.rejects(() => byName.get('pdf2epub_begin').execute({}, {}), /"input"/)
 await assert.rejects(
-  () => tool.execute({ input: path.join(ROOT, '.out', 'does-not-exist.pdf') }, {}),
+  () => byName.get('pdf2epub_begin').execute({ input: path.join(ROOT, '.out', 'does-not-exist.pdf') }, {}),
   /PDF not found/,
 )
-ok('1g tool execute reaches the pipeline and surfaces its error')
+ok('1f begin validates its arguments and surfaces a missing PDF')
+
+await assert.rejects(
+  () => byName.get('pdf2epub_status').execute({ runId: 'not-a-run' }, {}),
+  /not a run id/,
+)
+ok('1g status refuses a token that begin did not issue')
 
 /* 2. the route table ------------------------------------------------------ */
 

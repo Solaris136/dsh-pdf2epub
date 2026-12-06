@@ -82,7 +82,7 @@ const ctx = {
 }
 
 const server = await import(pathToFileURL(path.join(ROOT, 'dist', 'src', 'host', 'server.js')).href)
-server.registerRoutes(ctx, {})
+server.registerRoutes(ctx)
 
 const route = recorded.routes.find(candidate => candidate.path === EPUB)
 assert.ok(route !== undefined, `route ${EPUB} must be registered`)

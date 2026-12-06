@@ -123,13 +123,6 @@ export interface EpubBook {
   allowScripts?: boolean
 }
 
-/**
- * The object `buildEpub()` takes — the book itself, including the build-time
- * switches (`css`, `allowScripts`). There is no second options argument, so
- * this name is for callers that assemble a build request as one value.
- */
-export type EpubBuildOptions = EpubBook
-
 /** Options of {@link validateChapterHtml}. */
 export interface ValidateChapterHtmlOptions {
   /**

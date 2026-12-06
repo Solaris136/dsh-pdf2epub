@@ -1,7 +1,7 @@
 {
   "name": "dsh-pdf2epub",
   "version": "0.0.1",
-  "description": "Fully automatic PDF to EPUB 3 plugin for DeepSeek Harness: page-by-page vision-model transcription, multi-model cross review, semantic EPUB assembly, token accounting.",
+  "description": "Agent-driven PDF to EPUB 3 page service for DeepSeek Harness: deterministic page rendering, sentinels, figures and EPUB assembly, with the main session (and whatever subagents it spawns) doing the vision transcription.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -33,7 +33,7 @@
     "build:test": "tsc -p tsconfig.test.json",
     "prepare": "npm run build",
     "pretest": "npm run build && npm run build:test",
-    "test": "node dist-test/src/pdf/smoke.mjs && node dist-test/src/model/test.mjs && node dist-test/src/epub/test.mjs && node dist-test/src/epub/hardening.test.mjs && node dist-test/test/e2e.mjs",
+    "test": "node dist-test/src/pdf/smoke.mjs && node dist-test/src/model/test.mjs && node dist-test/src/epub/test.mjs && node dist-test/src/epub/hardening.test.mjs && node dist-test/src/service/test.mjs && node dist-test/test/e2e.mjs",
     "pretest:harness": "npm run build && npm run build:test",
     "test:harness": "node dist-test/test/harness/host-check.mjs && node dist-test/test/harness/epub-route-check.mjs && node dist-test/test/harness/client-check.mjs && node dist-test/test/harness/locale-check.mjs && node dist-test/test/harness/preview-check.mjs && node dist-test/test/harness/route-path.mjs && node dist-test/test/harness/security-check.mjs",
     "check:syntax": "npm run build && npm run build:test && node dist-test/test/ci/check-static.mjs",

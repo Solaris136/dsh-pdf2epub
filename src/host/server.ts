@@ -1,13 +1,10 @@
 /**
- * Host entry for the pdf2epub plugin: the request contract the tool validates
- * against, the conversion call that projects a pipeline result onto the tool's
- * canonical value, and the one HTTP route left — `GET /epub`, which feeds the
- * `.epub` document preview.
+ * Host entry for the pdf2epub plugin's HTTP surface: the one route left,
+ * `GET /epub`, which feeds the `.epub` document preview.
  *
- * The panel's HTTP surface (a POST starter, `/state`, `/models`, `/book`,
- * `/file`, and the job table they projected from) was deleted with the panel:
- * conversion now happens inside a synchronous tool call, and a big book is
- * batched by the `pdf2epub` skill rather than polled from a UI.
+ * The old conversion call (and its pipeline loader) was deleted with the
+ * one-shot model tool: conversion is now the `pdf2epub_*` page service, driven
+ * by the main session, and this file only owns the read-only preview route.
  *
  * Host contracts that still shape this file (see docs/api-contracts.md §4, §5, §7):
  *  - A registered route is unauthenticated, so the route re-checks
@@ -35,21 +32,9 @@ import type { Stats } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
-import type { AttachmentsService, HostPorts, LlmService } from '../types/host.js'
-import type {
-  CanonicalConversion,
-  ConversionProgressEvent,
-  ConversionSpec,
-  FootnotePlacement,
-  PipelineResult,
-  ResolvedConfig,
-} from '../types/plugin.js'
+import type { AttachmentsService, LlmService } from '../types/host.js'
 import type { SkillHost } from './skill.js'
-
-/** Re-exported so a consumer can name the pipeline result through this module. */
-export type { PipelineResult }
 
 /* -------------------------------------------------------------------------- */
 /* Host contracts                                                            */
@@ -84,7 +69,7 @@ export interface ConnectionService {
 /**
  * The `tools` Host service, as far as this module is concerned.
  *
- * The `pdf2epub` definition itself lives in `index.ts`; the registrar only has
+ * The five `pdf2epub_*` definitions live in `index.ts`; the registrar only has
  * to forward whatever object it is handed, so the parameter stays `unknown`.
  */
 export interface ToolsService {
@@ -166,364 +151,6 @@ const CONTENT_MEDIA_RE = /^(?:application\/xhtml\+xml|text\/html)$/
 const CONTENT_SUFFIX_RE = /\.x?html?$/i
 
 /* -------------------------------------------------------------------------- */
-/* Conversion                                                                */
-/* -------------------------------------------------------------------------- */
-
-/**
- * One progress event from `runConversion`.
- *
- * The contract itself lives in `types/plugin.ts` ({@link ConversionProgressEvent})
- * so the pipeline and this layer agree on it; the name is kept here because
- * this module's public signatures use it.
- */
-export type ProgressEvent = ConversionProgressEvent
-
-/** Options `runConversion` consumes. */
-export interface PipelineOptions {
-  host: HostPorts
-  spec: ConversionSpec
-  config: ResolvedConfig
-  signal?: AbortSignal
-  onProgress?: (event: ProgressEvent) => void
-}
-
-/**
- * The conversion pipeline module, as {@link loadPipeline} hands it back.
- *
- * Declared here rather than imported: the module is loaded through a URL with a
- * cache-bust query, and TypeScript cannot name that specifier, so the load
- * result is cast and only this shape is checked here. `PipelineResult` is the
- * shared contract from `types/plugin.ts`; `PipelineOptions` is the options bag
- * this file hands over.
- */
-export interface PipelineModule {
-  runConversion(options: PipelineOptions): Promise<PipelineResult>
-  PROMPT_VERSION: number
-}
-
-/**
- * Absolute URL of the conversion pipeline, resolved against this module.
- *
- * Kept as a `URL` rather than a path: {@link loadPipeline} appends a version
- * query to `href`, and the result has to stay a valid module specifier on every
- * platform (a raw Windows path would need escaping first).
- *
- * That query also decides whether the pipeline's own submodules are re-read:
- * their import specifiers carry `?v=<LOCAL_MODULE_VERSION>` (see
- * `src/pipeline.ts`), and those URLs are only seen when the pipeline module
- * itself is evaluated again. The file's mtime cannot express "only the
- * submodules changed", which is why the second stamp below exists.
- */
-const PIPELINE_URL = new URL('../pipeline.js', import.meta.url)
-
-/**
- * Manual API stamp mixed into the pipeline's cache-bust query, next to the mtime.
- *
- * WHY: the mtime query re-evaluates `pipeline.js` when THAT file changes, but its
- * submodules are separate URLs and are only re-read because `pipeline.js` is
- * evaluated again and resolves them afresh. Change `model/assemble.js`,
- * `epub/build.js` or `host/bridge.js`, bump `LOCAL_MODULE_VERSION` in
- * `src/pipeline.ts`, reload the plugin — and `pipeline.js` is byte-for-byte
- * unchanged, so the mtime query is identical, the loader hands back the module
- * it already has, and the new submodule URLs are never resolved. This constant
- * makes the loader's URL move when that stamp does, which is what lets the two
- * levels bust independently: mtime covers the pipeline body, the API version
- * covers "a submodule changed but the entry file did not".
- *
- * WHEN TO BUMP: in the same edit as `LOCAL_MODULE_VERSION` in `src/pipeline.ts` —
- * the two numbers are one fact written twice — and therefore whenever any file
- * under `src/model/`, `src/epub/`, `src/pdf/` or `src/host/` changes. Bumping it
- * on its own is harmless: it costs one re-evaluation of the pipeline.
- *
- * Both this and the mtime are a development / hot-reload convenience, not a
- * shipping mechanism. Every reloaded revision stays in the ESM cache for the
- * life of the process, so a release still has to be verified after restarting
- * the host.
- */
-const PIPELINE_API_VERSION = 5
-
-/** Composed cache-bust stamp (`<mtime>-<PIPELINE_API_VERSION>`) the module below was loaded with; `undefined` until a load succeeds. */
-let pipelineVersion: string | undefined
-
-/** Namespace of the pipeline module as last loaded, or `undefined` before the first load. */
-let pipelineModule: PipelineModule | undefined
-
-/**
- * Load the conversion pipeline, re-evaluating it whenever its file changed.
- *
- * Deferred instead of imported at module load so registering the tool and the
- * routes never depends on the pipeline's native dependencies (mupdf is a WASM
- * module that initialises on import). A load failure therefore surfaces on the
- * first conversion, inside the caller's own error handling, rather than through
- * the host's plugin loader. Nothing is cached on failure, so a repaired install
- * converts without restarting the host.
- *
- * WHY THE MTIME QUERY — Node's ESM cache is process-wide and keyed by URL, and a
- * plugin reload (`plugin_manager set_plugin` false then true) only re-evaluates
- * `index.js` and this file. `pipeline.js` was already imported once, so it keeps
- * running the copy from the FIRST load forever: editing it and reloading changed
- * nothing, and a conversion kept replaying the old pipeline down to a
- * byte-identical report. Appending the file's own modification time to the URL
- * gives an edited file a new module identity, so an edit takes effect on the next
- * conversion without restarting the host.
- *
- * WHY THE SECOND STAMP — the mtime says nothing about the pipeline's own
- * `import`s. Those carry a manual `?v=` (see `LOCAL_MODULE_VERSION` in
- * `src/pipeline.ts`) and only take effect when this loader hands out a NEW
- * pipeline module; with `pipeline.js` untouched the mtime query is unchanged and
- * the old module — old submodules included — is returned. The API version below
- * is therefore part of the query as well, so bumping it after a submodule-only
- * change forces that re-evaluation. The two halves bust independently: mtime for
- * the pipeline body, API version for the graph below it.
- *
- * The stamp is the file's mtime, never `Date.now()`: a per-call query would mint
- * a fresh URL on every call and rebuild the pipeline's module-level state each
- * time. An unchanged file (and an unchanged API version) keeps one URL, hence
- * one module object. This whole scheme is a development convenience — a released
- * version should still be verified after a host restart, and every reloaded
- * revision stays in the ESM cache for the life of the process.
- *
- * One `stat` runs per call (microseconds) and the module is cached against the
- * composed stamp, so an untouched install pays a stat plus a compare and nothing
- * else. A failed `stat` is not treated as fatal: the plain URL is imported so a
- * real load error is thrown as-is instead of being masked by this helper. That
- * plain URL is also the one reason a load can land outside the stamp table: a
- * missing file has no mtime to name it with.
- *
- * Exported so the `.out` checks can pin this behaviour without running a
- * conversion: a changed stamp must load a new module object, an unchanged one
- * must reuse the module already loaded.
- */
-export async function loadPipeline(): Promise<PipelineModule> {
-  const version = await pipelineStamp()
-  if (version === undefined) return (await import(PIPELINE_URL.href)) as PipelineModule
-  const stamp = `${version}-${PIPELINE_API_VERSION}`
-  if (pipelineModule !== undefined && stamp === pipelineVersion) return pipelineModule
-  /* The specifier is computed (`?v=` cache bust), so TypeScript types the load
-   * as `any`; the cast is the one place that names the module's shape. */
-  const loaded = (await import(`${PIPELINE_URL.href}?v=${stamp}`)) as PipelineModule
-  pipelineVersion = stamp
-  pipelineModule = loaded
-  return loaded
-}
-
-/**
- * The pipeline file's modification time, truncated to whole milliseconds.
- *
- * `mtimeMs` is fractional on some filesystems, and any change of the file has to
- * show up as a different stamp, so it is truncated to an integer before it
- * becomes a URL: two reads of one untouched file then agree exactly. `undefined`
- * means "no usable stamp" — the path is missing, is not a regular file, or
- * `stat` failed — which sends {@link loadPipeline} down its uncached
- * plain-import path.
- */
-async function pipelineStamp(): Promise<number | undefined> {
-  try {
-    const info = await stat(fileURLToPath(PIPELINE_URL))
-    return info.isFile() ? Math.trunc(info.mtimeMs) : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * The host slice `runConversion` consumes.
- *
- * The pipeline only ever touches `llm` and `attachments` (see
- * `src/host/bridge.ts`), so the seam stays explicit instead of handing the
- * whole context over.
- *
- * @param ctx - plugin context.
- * @returns host services for the pipeline.
- */
-function hostOf(ctx: PluginContext): HostPorts {
-  return { llm: ctx.llm, attachments: ctx.attachments }
-}
-
-/**
- * Whether a string names one of the two footnote placements.
- *
- * A predicate rather than the JS's inline comparison, so the narrowed type
- * reaches `spec.footnotePlacement`; the accepted values and the refusal message
- * are unchanged.
- *
- * @param value - candidate.
- * @returns true for `chapter` and `inline`.
- */
-function isFootnotePlacement(value: string): value is FootnotePlacement {
-  return value === 'chapter' || value === 'inline'
-}
-
-/**
- * Validate and normalize one conversion request.
- *
- * Only supplied keys are copied: the pipeline falls back to the plugin
- * configuration and then to its own defaults, and treats `undefined` as absent.
- * Rejecting bad types here keeps a typo from surfacing as a 72-dpi render.
- *
- * @param input - untrusted arguments (tool call or POST body).
- * @returns a spec `runConversion` accepts.
- * @throws {Error} when a field has an unusable type.
- */
-export function parseSpec(input: unknown): ConversionSpec {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('pdf2epub: arguments must be an object')
-  }
-  const args = input as Record<string, unknown>
-  const source = args.input
-  if (typeof source !== 'string' || source.trim() === '') {
-    throw new Error('pdf2epub: "input" must be the PDF path (absolute, or relative to the working directory)')
-  }
-  const spec: ConversionSpec = { input: source }
-  if (args.outputDir !== undefined) spec.outputDir = requireString(args.outputDir, 'outputDir')
-  if (args.model !== undefined) spec.model = requireString(args.model, 'model')
-  if (args.reviewModels !== undefined) spec.reviewModels = requireStringArray(args.reviewModels, 'reviewModels')
-  for (const key of ['dpi', 'maxTokens', 'concurrency', 'splitLevel'] as const) {
-    if (args[key] !== undefined) spec[key] = requireNumber(args[key], key)
-  }
-  /* Page selection and metadata overrides: only the type is checked here. The
-   * page expression's grammar and its bounds against the real page count belong
-   * to the pipeline (`parsePageList` / `resolvePageSelection`), and a blank
-   * title/author/publisher means "keep the PDF's own metadata", so an empty
-   * string is passed through instead of being refused here. */
-  for (const key of ['pages', 'excludePages', 'title', 'author', 'publisher'] as const) {
-    const value = args[key]
-    if (value === undefined) continue
-    if (typeof value !== 'string') throw new Error(`pdf2epub: "${key}" must be a string`)
-    spec[key] = value
-  }
-  if (args.cover !== undefined) {
-    if (typeof args.cover !== 'boolean') throw new Error('pdf2epub: "cover" must be a boolean')
-    spec.cover = args.cover
-  }
-  /* Footnote layout: the two values are the whole vocabulary, so a typo is
-   * refused here instead of silently falling back to the default. */
-  if (args.footnotePlacement !== undefined) {
-    const value = requireString(args.footnotePlacement, 'footnotePlacement')
-    if (!isFootnotePlacement(value)) {
-      throw new Error('pdf2epub: "footnotePlacement" must be "chapter" or "inline"')
-    }
-    spec.footnotePlacement = value
-  }
-  if (args.footnoteLinks !== undefined) {
-    if (typeof args.footnoteLinks !== 'boolean') throw new Error('pdf2epub: "footnoteLinks" must be a boolean')
-    spec.footnoteLinks = args.footnoteLinks
-  }
-  /* The text-layer path is on unless this is a literal false; the pipeline
-   * refuses the layer itself when it is an OCR overlay, names no font or holds
-   * unreadable characters (see `assessTextLayer`). */
-  if (args.textLayer !== undefined) {
-    if (typeof args.textLayer !== 'boolean') throw new Error('pdf2epub: "textLayer" must be a boolean')
-    spec.textLayer = args.textLayer
-  }
-  if (args.force !== undefined) {
-    if (typeof args.force !== 'boolean') throw new Error('pdf2epub: "force" must be a boolean')
-    spec.force = args.force
-  }
-  return spec
-}
-
-/**
- * Resolve the primary model route for one request.
- *
- * `primaryModel` is configuration, so it may legitimately be empty (a fresh
- * install loads, shows its panel, and fails here — with a message naming the
- * setting — only when a conversion actually starts). A per-call `model` wins,
- * exactly as it does inside the pipeline.
- *
- * @param config - normalized plugin configuration.
- * @param spec - validated spec.
- * @returns the `provider/model` route to use.
- * @throws {Error} when neither the request nor the configuration names one.
- */
-function requireModelRoute(config: ResolvedConfig, spec: ConversionSpec): string {
-  const route = typeof spec.model === 'string' && spec.model.trim() !== ''
-    ? spec.model
-    : config.primaryModel
-  if (typeof route !== 'string' || route.trim() === '') {
-    throw new Error('dsh-pdf2epub: primaryModel is not configured; set it to provider/model in the plugin settings')
-  }
-  return route
-}
-
-/** Cancellation and progress sink one conversion accepts. */
-export interface ConversionOptions {
-  signal?: AbortSignal
-  onProgress?: (event: ProgressEvent) => void
-}
-
-/**
- * Run one conversion to completion and project it onto the canonical tool value.
- *
- * @param ctx - plugin context carrying `llm` and `attachments`.
- * @param config - normalized plugin configuration.
- * @param spec - validated spec (see {@link parseSpec}).
- * @param options - cancellation and progress sink.
- * @returns canonical value declared by the tool's `output.schema`.
- * @throws {Error} when no model route is configured, or the pipeline fails.
- */
-export async function convertToCanonical(
-  ctx: PluginContext,
-  config: ResolvedConfig,
-  spec: ConversionSpec,
-  options: ConversionOptions = {},
-): Promise<CanonicalConversion> {
-  requireModelRoute(config, spec)
-  const { runConversion } = await loadPipeline()
-  const result = await runConversion({
-    host: hostOf(ctx),
-    spec,
-    config,
-    signal: options.signal,
-    onProgress: options.onProgress,
-  })
-  return finalizeConversion(result)
-}
-
-/**
- * Derive the canonical value from a pipeline result.
- *
- * The pipeline already writes all three files (`<book>.epub`,
- * `<book>.report.json`, `<book>.book.json`); this only validates that it
- * reported them and flattens the report into the counts and token totals the
- * tool contract declares.
- *
- * @param result - pipeline result (`{ epubPath, reportPath, bookJsonPath, report }`).
- * @returns canonical value.
- * @throws {Error} when the pipeline returned no usable output path.
- */
-async function finalizeConversion(result: PipelineResult | undefined): Promise<CanonicalConversion> {
-  const epubPath = requireOutputPath(result?.epubPath, 'epubPath')
-  const reportPath = requireOutputPath(result?.reportPath, 'reportPath')
-  const bookJsonPath = requireOutputPath(result?.bookJsonPath, 'bookJsonPath')
-  /* `report` is the pipeline's own JSON and stays `unknown` in the shared type,
-   * so every level is read as a record — the same tolerance the JS's `typeof`
-   * guards expressed, including for a report written by an older revision. */
-  const report = recordOf(result?.report)
-  const book = recordOf(report.book)
-  const stats = recordOf(report.stats)
-  const tokens = recordOf(report.tokens)
-  const pages = report.pages
-  return {
-    ok: true,
-    epubPath,
-    reportPath,
-    bookJsonPath,
-    pages: wholeNumber(book.pages, Array.isArray(pages) ? pages.length : 0),
-    chapters: wholeNumber(book.chapters, stats.chapters),
-    tokens: {
-      input: wholeNumber(tokens.input),
-      output: wholeNumber(tokens.output),
-      total: wholeNumber(tokens.total),
-    },
-    degradedPages: wholeNumber(
-      stats.pagesDegraded,
-      Array.isArray(pages) ? pages.filter((page: unknown) => recordOf(page).degraded === true).length : 0,
-    ),
-  }
-}
-
-/* -------------------------------------------------------------------------- */
 /* Routes                                                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -541,10 +168,8 @@ async function finalizeConversion(result: PipelineResult | undefined): Promise<C
  * one; see {@link resolveEpubPath}.
  *
  * @param ctx - plugin context carrying `webServer` and `connection`.
- * @param config - normalized plugin configuration.
  */
-export function registerRoutes(ctx: PluginContext, config: ResolvedConfig): void {
-  void config
+export function registerRoutes(ctx: PluginContext): void {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATHS.epub,
@@ -1720,81 +1345,6 @@ function resolveEpubPath(
  */
 function recordOf(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
-}
-
-
-/**
- * Coerce a value to a whole non-negative number.
- *
- * @param value - candidate.
- * @param fallback - used when the candidate is not finite.
- * @returns rounded count, or the fallback's rounded count, or 0.
- */
-function wholeNumber(value: unknown, fallback: unknown = 0): number {
-  const number = Number(value)
-  if (Number.isFinite(number)) return Math.max(0, Math.round(number))
-  const spare = Number(fallback)
-  return Number.isFinite(spare) ? Math.max(0, Math.round(spare)) : 0
-}
-
-/**
- * Require one non-empty string argument.
- *
- * @param value - candidate.
- * @param key - field name, for the message.
- * @returns the string.
- * @throws {Error} when the value is not a non-empty string.
- */
-function requireString(value: unknown, key: string): string {
-  if (typeof value !== 'string' || value.trim() === '') throw new Error(`pdf2epub: "${key}" must be a non-empty string`)
-  return value
-}
-
-/**
- * Require an array of non-empty strings.
- *
- * @param value - candidate.
- * @param key - field name, for the message.
- * @returns the strings.
- * @throws {Error} when the value is not such an array.
- */
-function requireStringArray(value: unknown, key: string): string[] {
-  if (!Array.isArray(value)) throw new Error(`pdf2epub: "${key}" must be an array of provider/model strings`)
-  return value.map((item: unknown, index: number) => {
-    if (typeof item !== 'string' || item.trim() === '') {
-      throw new Error(`pdf2epub: "${key}[${index}]" must be a non-empty provider/model string`)
-    }
-    return item
-  })
-}
-
-/**
- * Require a finite number.
- *
- * @param value - candidate.
- * @param key - field name, for the message.
- * @returns the number.
- * @throws {Error} when the value is not finite.
- */
-function requireNumber(value: unknown, key: string): number {
-  const number = Number(value)
-  if (!Number.isFinite(number)) throw new Error(`pdf2epub: "${key}" must be a number`)
-  return number
-}
-
-/**
- * Require one output path returned by the pipeline.
- *
- * @param value - candidate.
- * @param key - field name, for the message.
- * @returns absolute path.
- * @throws {Error} when the pipeline returned nothing usable.
- */
-function requireOutputPath(value: unknown, key: string): string {
-  if (typeof value !== 'string' || value === '') {
-    throw new Error(`pdf2epub: conversion finished without a ${key}`)
-  }
-  return path.resolve(value)
 }
 
 /**

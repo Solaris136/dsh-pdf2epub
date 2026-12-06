@@ -1,6 +1,7 @@
 /**
- * Plugin-level contracts shared by the host entry (`index.ts`), the HTTP/job
- * layer (`host/server.ts`) and the conversion pipeline (`pipeline.ts`).
+ * Plugin-level contracts shared by the host entry (`index.ts`), the page
+ * service (`src/service/`) and the deterministic assembly pipeline
+ * (`src/pipeline.ts`).
  *
  * Type-only module: every import is erased at compile time, so this file adds no
  * runtime edge to the emitted graph.
@@ -10,20 +11,20 @@
 export type FootnotePlacement = 'chapter' | 'inline'
 
 /**
- * Plugin configuration after {@link NormalizeConfig} ran: every key present and
- * every numeric key clamped into its range.
+ * Plugin configuration after `normalizeConfig` ran: every key present and every
+ * numeric key clamped into its range.
+ *
+ * These are the settings the agent-driven page service still reads. The old
+ * in-tool model loop also read `reviewModels`, `maxTokens` and `concurrency`;
+ * the main session now chooses reviewer models and subagent counts itself, so
+ * those knobs are gone. `src/pipeline.ts` describes its own legacy config
+ * shape for the regression suite.
  */
 export interface ResolvedConfig {
-  /** Vision model route (`provider/model`) used for transcription. */
+  /** Default vision model route (`provider/model`) for `pdf2epub_begin`. */
   primaryModel: string
-  /** Extra model routes that cross-review weak pages. */
-  reviewModels: string[]
   /** Requested page render DPI, already clamped to 72..300. */
   dpi: number
-  /** Output ceiling for one page transcription, clamped to 512..16000. */
-  maxTokens: number
-  /** Pages transcribed at once, clamped to 1..16. */
-  concurrency: number
   /** Heading level that starts a new chapter, clamped to 1..6. */
   splitLevel: number
   /** Language tag written into the EPUB. */
@@ -42,13 +43,10 @@ export interface ResolvedConfig {
 }
 
 /**
- * One conversion request: the shared shape the model tool, `POST /run` and a
- * direct `runConversion()` caller all produce.
+ * One conversion request for the legacy one-shot pipeline.
  *
- * Every key except `input` is optional; the pipeline falls back to the plugin
- * configuration and then to its own defaults, and treats `undefined` as absent.
- * `sessionId` and `modified` are added by higher layers (the tool executor and
- * the pipeline's own metadata resolution respectively).
+ * Only `runConversion` (and its regression suite) uses this now; the agent
+ * tools take their arguments through `src/service/service.ts` instead.
  */
 export interface ConversionSpec {
   /** PDF path: absolute, or relative to the working directory. */
@@ -85,34 +83,21 @@ export interface ConversionSpec {
   footnotePlacement?: FootnotePlacement
   /** Link footnote markers to their notes (and back). */
   footnoteLinks?: boolean
-  /**
-   * Transcribe pages that carry their own text layer from that text, without
-   * rendering or uploading the page image. Defaults to on; `false` forces the
-   * image path, which is the escape hatch for a book whose layer is wrong in
-   * ways the automatic check cannot see (a bad OCR layer that reads plausibly).
-   */
+  /** Transcribe pages that carry their own text layer from that text. */
   textLayer?: boolean
   /** Ignore the per-page disk cache and transcribe every selected page again. */
   force?: boolean
-  /** ISO 8601 modification timestamp for `dcterms:modified` (pipeline detail). */
+  /** ISO 8601 modification timestamp for `dcterms:modified`. */
   modified?: string
   /** Session routing id forwarded to every model call. */
   sessionId?: string
 }
 
-/** Token counts as the canonical tool value reports them. */
-export interface TokenTotals {
-  input: number
-  output: number
-  total: number
-}
-
 /**
- * One progress event emitted by the pipeline (`runConversion`'s `onProgress`).
+ * One progress event emitted by `runConversion` (`onProgress`).
  *
- * The pipeline only emits the phases below; the job layer additionally stores
- * `queued`/`failed`/`cancelled` in its own record. Every field is optional
- * because each phase carries its own subset.
+ * The agent-driven page service does not use this: progress is read through
+ * `pdf2epub_status`.
  */
 export interface ConversionProgressEvent {
   /** Wall-clock time the event was produced (`Date.now()`). */
@@ -147,7 +132,7 @@ export interface ConversionProgressEvent {
   reportPath?: string
 }
 
-/** What `runConversion` resolves to; the host layer projects it onto the tool value. */
+/** What `runConversion` resolves to. */
 export interface PipelineResult {
   /** Absolute path of the written EPUB. */
   epubPath: string
@@ -157,20 +142,4 @@ export interface PipelineResult {
   bookJsonPath: string
   /** The report object as written (shape owned by the pipeline). */
   report: unknown
-}
-
-/** Canonical conversion value declared by the `pdf2epub` tool's output schema. */
-export interface CanonicalConversion {
-  ok: true
-  epubPath: string
-  reportPath: string
-  bookJsonPath: string
-  /** Pages in the PDF. */
-  pages: number
-  /** Chapters assembled into the EPUB. */
-  chapters: number
-  /** This run's own spend (cache reuse is reported separately upstream). */
-  tokens: TokenTotals
-  /** Pages kept in the book but flagged degraded. */
-  degradedPages: number
 }

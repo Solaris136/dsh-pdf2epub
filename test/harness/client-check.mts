@@ -1,8 +1,8 @@
 // Self-check for client.js: the loader contract, and the ONE registration the
 // plugin still makes — the `.epub` document preview.
 //
-// The sidebar panel was retired (conversion runs through the `pdf2epub` agent
-// tool and skill, not through a click). This file therefore fails loudly if a
+// The sidebar panel was retired (conversion runs through the `pdf2epub_*` page
+// tools and skill, not through a click). This file therefore fails loudly if a
 // `main` / `sidebar.panellist` registration ever comes back without a decision
 // to ship the UI again, and it proves the reader still registers with an id, a
 // title and the `.epub` extension.

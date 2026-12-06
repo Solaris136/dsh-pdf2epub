@@ -206,7 +206,7 @@ async function unpackSample() {
     webServer: { register(route) { routes.push(route); return () => {} } },
     connection: { requestRejection: () => undefined },
   }
-  registerRoutes(fake, {})
+  registerRoutes(fake)
   const route = routes.find(item => item.path === '/dsh-pdf2epub/epub')
   const response = await route.resource({
     headers: { host: '127.0.0.1:1' },

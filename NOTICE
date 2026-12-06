@@ -16,4 +16,3 @@ contains no mupdf source or binary; it is installed by the user with
 `npm install`.
 
   - fflate, MIT License.
-  - saxes (development only), ISC License.

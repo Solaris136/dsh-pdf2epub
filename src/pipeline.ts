@@ -61,12 +61,10 @@
  * submodule identity, which is what makes a reload reach one level down.
  *
  * WHEN TO BUMP: whenever a file under `src/model/`, `src/epub/`, `src/pdf/` or
- * `src/host/` changes - this file excepted. A forgotten bump is invisible: the
- * running host silently keeps the previous copy of the edited module.
- * `src/host/server.js` carries a matching `PIPELINE_API_VERSION` and has to be
- * bumped together with this number, because the pipeline URL only moves with
- * `pipeline.js`'s own mtime: with the file itself unchanged the loader would
- * hand back the module it already has and never see the import URLs below.
+ * `src/host/` changes - this file excepted. A forgotten bump is invisible: a
+ * long-lived process keeps the previous copy of the edited module. The legacy
+ * `runConversion()` engine is loaded directly by the regression suite
+ * (`test/e2e.mts`), so there is no host loader stamp to keep in step any more.
  *
  * The value is applied to the dynamic imports below at run time, so it is named
  * once instead of being repeated as a literal in every specifier. Bump this
@@ -96,7 +94,7 @@ import type { PageTextLine, PromptPreviousTail, TranscriptionPrompt } from './mo
 import type { Ledger } from './model/usage.js'
 import type { PdfBlock, PdfHandle, RenderedPage } from './pdf/index.js'
 import type { HostPorts, ModelRoute } from './types/host.js'
-import type { ConversionProgressEvent, ConversionSpec, PipelineResult, ResolvedConfig } from './types/plugin.js'
+import type { ConversionProgressEvent, ConversionSpec, FootnotePlacement, PipelineResult } from './types/plugin.js'
 
 /* -------------------------------------------------------------------------- */
 /* Versioned local imports                                                    */
@@ -153,7 +151,7 @@ const { REASONING_HEADROOM, callModel, imageBlock, parseRoute, resolveRoute } = 
 export const PROMPT_VERSION = 4
 
 /** Hard ceiling on pages, so a mis-specified input cannot run forever. */
-const MAX_PAGES = 5000
+export const MAX_PAGES = 5000
 
 /**
  * Pages transcribed one after another at the start of a run, in document order.
@@ -183,7 +181,7 @@ const COVER_HREF = 'images/cover.png'
  * small, so the extra pixels are cheap and the illustration reads better on a
  * high-DPI screen. `cropRegion` still caps the long edge at 1600px.
  */
-const FIGURE_DPI = 200
+export const FIGURE_DPI = 200
 
 /**
  * Highest render DPI that can still reach the model.
@@ -193,7 +191,7 @@ const FIGURE_DPI = 200
  * A4 page rendered above ~150 DPI is downsampled back to the same visible
  * resolution: the extra DPI only costs render time and upload bytes.
  */
-const MAX_EFFECTIVE_DPI = 150
+export const MAX_EFFECTIVE_DPI = 150
 
 /**
  * How much of one model reply a failed page keeps for the report.
@@ -227,7 +225,7 @@ const NO_BOOK_TEXT_WARNING =
  * anything above it is a page the model failed to read, and keeps the failure
  * behaviour it always had.
  */
-const BLANK_PAGE_INK_RATIO = 0.005
+export const BLANK_PAGE_INK_RATIO = 0.005
 
 /**
  * `page.failure` of a page that is provably blank.
@@ -452,8 +450,8 @@ export interface RunConversionOptions {
    * every model call carries (see {@link resolveSessionId}).
    */
   spec: ConversionSpec
-  /** Plugin configuration. */
-  config: ResolvedConfig
+  /** Legacy pipeline settings; the page service has its own trimmed config. */
+  config: PipelineConfig
   /** Progress sink. */
   onProgress?: (event: ConversionProgressEvent) => void
   /** Cancellation. */
@@ -478,6 +476,21 @@ export interface RunConversionOptions {
    * normal page.
    */
   pageInkRatio?: PageInkRatio
+}
+
+/** Settings `runConversion` reads; the old tool's fields stay supported here. */
+export interface PipelineConfig {
+  primaryModel?: string
+  reviewModels?: readonly string[]
+  dpi?: number
+  maxTokens?: number
+  concurrency?: number
+  splitLevel?: number
+  language?: string
+  footnotePlacement?: FootnotePlacement
+  footnoteLinks?: boolean
+  textLayer?: boolean
+  outputDir?: string
 }
 
 /**
@@ -628,7 +641,11 @@ export async function runConversion(options: RunConversionOptions): Promise<Conv
   const outputDir = path.resolve(spec.outputDir ?? config.outputDir ?? path.dirname(inputPath))
   await mkdir(outputDir, { recursive: true })
 
-  const primaryRoute = parseRoute(spec.model ?? config.primaryModel)
+  const configuredModel = spec.model ?? config.primaryModel
+  if (typeof configuredModel !== 'string' || configuredModel.trim() === '') {
+    throw new Error('primaryModel is not configured; set it to provider/model')
+  }
+  const primaryRoute = parseRoute(configuredModel)
   const reviewRoutes = (spec.reviewModels ?? config.reviewModels ?? []).map(parseRoute)
   const allRoutes = [primaryRoute, ...reviewRoutes]
 
@@ -1212,7 +1229,7 @@ const MAX_LAYER_INPUT_CHARS = 12000
  * @param blocks - the page's structured-text blocks.
  * @returns one entry per non-empty line, with the size that line was set in.
  */
-function textLinesOf(blocks: readonly PdfBlock[]): PageTextLine[] {
+export function textLinesOf(blocks: readonly PdfBlock[]): PageTextLine[] {
   const out: PageTextLine[] = []
   for (const block of blocks) {
     const lines: ReadonlyArray<{ text: string; size?: number }> = Array.isArray(block.lines) && block.lines.length > 0
@@ -1556,7 +1573,7 @@ async function extractPageFigures(args: ExtractFiguresArgs): Promise<ExtractFigu
       assets.push({ href, mediaType: 'image/png', data: png })
       figures.push({ bbox: [...bbox], href, bytes: png.length })
     } catch (error) {
-      warnings.push(figureFailureWarning(pageIndex, figureNumber, error))
+      warnings.push(figureWarning(pageIndex + 1, figureNumber, error))
     }
   }
   return { assets, figures, warnings }
@@ -1612,7 +1629,7 @@ async function restoreCachedFigures(args: RestoreFiguresArgs): Promise<RestoreFi
       }
       data = cropped.png
     } catch (error) {
-      warnings.push(figureFailureWarning(pageIndex, href, error))
+      warnings.push(figureWarning(pageIndex + 1, href, error))
     }
     if (data === null) {
       const block = blocks.find(item => item !== null && typeof item === 'object' && item.image === href)
@@ -1635,14 +1652,17 @@ async function restoreCachedFigures(args: RestoreFiguresArgs): Promise<RestoreFi
 /**
  * One human-readable sentence about a figure that fell back to caption-only.
  *
- * @param pageIndex - 0-based page index.
+ * Shared by the legacy pipeline and the page service so both produce the same
+ * warning line.
+ *
+ * @param page - 1-based page number.
  * @param label - figure number, or its href when restoring from cache.
  * @param error - what the cropper threw.
  * @returns warning line for `report.warnings`.
  */
-function figureFailureWarning(pageIndex: number, label: number | string, error: unknown): string {
+export function figureWarning(page: number, label: number | string, error: unknown): string {
   const reason = error instanceof Error ? error.message : String(error)
-  return `page ${pageIndex + 1}: figure ${label} could not be cropped from the page image `
+  return `page ${page}: figure ${label} could not be cropped from the page image `
     + `(${reason.slice(0, 200)}); its caption is kept without the illustration`
 }
 
@@ -1781,7 +1801,7 @@ function pageText(page: AttemptPage): string {
  * @param page - a transcribed page record.
  * @returns the last block's final 80 characters, or null.
  */
-function pageTail(page: PageRecord | undefined): PromptPreviousTail | null {
+export function pageTail(page: PageRecord | undefined): PromptPreviousTail | null {
   const blocks = page?.blocks
   if (!Array.isArray(blocks)) return null
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
@@ -1804,7 +1824,7 @@ function pageTail(page: PageRecord | undefined): PromptPreviousTail | null {
  * `outputs` and `bookJsonPath` are null for the diagnostic report of a run that
  * produced no book: neither the EPUB nor the chapter list exists on that path.
  */
-interface BuildReportArgs {
+export interface BuildReportArgs {
   input: string
   epubPath: string | null
   reportPath: string
@@ -1849,6 +1869,8 @@ interface BuildReportArgs {
   coverWarning?: string | null
   /** True for the report of a run that produced no book text. */
   failed?: boolean
+  /** Extra warning lines a caller owns (the page service records one here). */
+  extraWarnings?: string[]
 }
 
 /**
@@ -1874,7 +1896,7 @@ interface BuildReportArgs {
  *
  * @returns the report object, ready to serialise.
  */
-function buildReport(args: BuildReportArgs): Report {
+export function buildReport(args: BuildReportArgs): Report {
   const { input, epubPath, reportPath, bookJsonPath, bookDir, outputName, alongsideInput, title, author, publisher, language, pdf, pages, flattened, chapters, tokens, cachedPages, startedAt, primaryRoute, reviewRoutes, requestedDpi, dpi, failed = false } = args
   // The JS took "an integer or nothing" here; the `typeof` guard is that check,
   // typed so the number the report carries is never `undefined`.
@@ -2021,6 +2043,7 @@ function buildReport(args: BuildReportArgs): Report {
       ...pathWarnings,
       ...(coverWarning === null ? [] : [coverWarning]),
       ...(failed === true ? [NO_BOOK_TEXT_WARNING] : []),
+      ...(Array.isArray(args.extraWarnings) ? args.extraWarnings : []),
     ],
     limitations: {
       images: 'figures are cropped from the page bitmap when the model supplies a usable bbox; '
@@ -2299,7 +2322,7 @@ function failureBreakdown(failedPages: readonly PageRecord[]): string {
  * @param page - a page record.
  * @returns true only for a page explicitly marked blank.
  */
-function isBlankPage(page: unknown): boolean {
+export function isBlankPage(page: unknown): boolean {
   return page !== null && typeof page === 'object' && (page as { blank?: unknown }).blank === true
 }
 
@@ -2332,7 +2355,7 @@ interface PageTextProbe {
  * @param page - a page record (untrusted when it comes back from the cache).
  * @returns true when the page may enter the book.
  */
-function pageHasBookText(page: unknown): boolean {
+export function pageHasBookText(page: unknown): boolean {
   if (page === null || typeof page !== 'object') return false
   const probe = page as PageTextProbe
   const blocks: unknown[] = Array.isArray(probe.blocks) ? probe.blocks : []
@@ -2356,7 +2379,7 @@ function pageHasBookText(page: unknown): boolean {
  * @param page - a page record.
  * @returns true when the page may enter the cache.
  */
-function pageCacheable(page: unknown): boolean {
+export function pageCacheable(page: unknown): boolean {
   if (isBlankPage(page)) {
     const record = page as { error?: unknown; blocks?: unknown }
     return (record.error ?? null) === null && Array.isArray(record.blocks) && record.blocks.length === 0
@@ -2374,7 +2397,7 @@ function pageCacheable(page: unknown): boolean {
  * @param candidates - values in priority order.
  * @returns the first cleaned, non-empty value, or `''`.
  */
-function firstMetadataText(...candidates: unknown[]): string {
+export function firstMetadataText(...candidates: unknown[]): string {
   for (const candidate of candidates) {
     if (typeof candidate !== 'string') continue
     const text = stripIllegalXml(candidate).trim()
@@ -2417,7 +2440,7 @@ function asciiDigits(value: string): string {
  * @returns ascending, unique, in-range 1-based page numbers.
  * @throws {Error} on bad syntax, a reversed range, an out-of-range page or an empty expression.
  */
-function parsePageList(expression: unknown, pageCount: number, optionName: string): number[] {
+export function parsePageList(expression: unknown, pageCount: number, optionName: string): number[] {
   const source = String(expression ?? '')
   const text = asciiDigits(source.replace(PAGE_EXPRESSION_SEPARATORS, ',').replace(PAGE_EXPRESSION_DASHES, '-')).trim()
   if (text === '') {
@@ -2479,7 +2502,7 @@ function parsePageList(expression: unknown, pageCount: number, optionName: strin
  *   of the selection (null for a whole-book run).
  * @throws {Error} when an expression is malformed or the selection is empty.
  */
-function resolvePageSelection(spec: ConversionSpec, pageCount: number): PageSelection {
+export function resolvePageSelection(spec: ConversionSpec, pageCount: number): PageSelection {
   const requested = spec.pages === undefined ? null : parsePageList(spec.pages, pageCount, 'pages')
   const excluded = spec.excludePages === undefined ? null : parsePageList(spec.excludePages, pageCount, 'excludePages')
   const removed = new Set<number>(excluded ?? [])
@@ -2530,7 +2553,7 @@ function resolvePageSelection(spec: ConversionSpec, pageCount: number): PageSele
  * @returns asset for `buildEpub`, plus the rendered size.
  * @throws {Error} when page 1 cannot be rendered (the caller turns that into a warning).
  */
-async function renderCoverImage(pdf: Pick<PdfHandle, 'info'>, renderPage: RenderCover): Promise<CoverImage> {
+export async function renderCoverImage(pdf: Pick<PdfHandle, 'info'>, renderPage: RenderCover): Promise<CoverImage> {
   const info = pdf.info()
   const longEdgePoints = Math.max(Number(info?.pageWidth) || 0, Number(info?.pageHeight) || 0)
   if (longEdgePoints <= 0) throw new Error('page 1 has no usable page box')
@@ -2580,7 +2603,7 @@ async function renderCoverImage(pdf: Pick<PdfHandle, 'info'>, renderPage: Render
  * @param info - `stat` result for the input file.
  * @returns `YYYY-MM-DDThh:mm:ssZ`.
  */
-function resolveModified(explicit: unknown, info: { mtimeMs?: number } | null): string {
+export function resolveModified(explicit: unknown, info: { mtimeMs?: number } | null): string {
   const asIso = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, 'Z')
   if (explicit instanceof Date && !Number.isNaN(explicit.getTime())) return asIso(explicit)
   if (typeof explicit === 'string' && explicit.trim() !== '') return explicit.trim()
@@ -2644,7 +2667,7 @@ function isBetterCoverEdge(candidate: number, current: number): boolean {
  * @param info - `stat` result for the input.
  * @returns 12 hex characters, safe as a path segment.
  */
-function inputFingerprint(inputPath: string, info: { size?: number; mtimeMs?: number } | null): string {
+export function inputFingerprint(inputPath: string, info: { size?: number; mtimeMs?: number } | null): string {
   const rawSize = info?.size
   const rawMtime = info?.mtimeMs
   const size = typeof rawSize === 'number' && Number.isFinite(rawSize) ? rawSize : 0
@@ -2671,7 +2694,7 @@ function inputFingerprint(inputPath: string, info: { size?: number; mtimeMs?: nu
  * @param route - primary model route.
  * @returns directory-safe settings segment, for example `100-fake_model`.
  */
-function settingsFingerprint(dpi: number, route: ModelRoute): string {
+export function settingsFingerprint(dpi: number, route: ModelRoute): string {
   return `${dpi}-${safeSegment(`${route.provider}/${route.model}`)}`
 }
 
@@ -2818,7 +2841,7 @@ async function isDirectory(target: string): Promise<boolean> {
 }
 
 /** One book-directory preparation job. */
-interface PrepareBookDirectoryArgs {
+export interface PrepareBookDirectoryArgs {
   /** Absolute directory this book's artifacts live in. */
   bookDir: string
   /** This run's page-cache directory (`<bookDir>/pages/<settings>`). */
@@ -2856,7 +2879,7 @@ interface PrepareBookDirectoryArgs {
  *
  * @returns one report warning line, or null when there was nothing to say.
  */
-async function prepareBookDirectory(args: PrepareBookDirectoryArgs): Promise<string | null> {
+export async function prepareBookDirectory(args: PrepareBookDirectoryArgs): Promise<string | null> {
   const { bookDir, pageDir, imagesDir, legacyPagesDir } = args
   const resumed = await isDirectory(bookDir)
   await mkdir(bookDir, { recursive: true })
@@ -2880,7 +2903,7 @@ async function prepareBookDirectory(args: PrepareBookDirectoryArgs): Promise<str
  * @param targetPagesDir - `<bookDir>/pages`; does not exist yet.
  * @returns a warning line describing what happened, or null when there was nothing to migrate.
  */
-async function migrateLegacyPages(legacyPagesDir: string, targetPagesDir: string): Promise<string | null> {
+export async function migrateLegacyPages(legacyPagesDir: string, targetPagesDir: string): Promise<string | null> {
   if (!(await isDirectory(legacyPagesDir))) return null
   const legacyRoot = path.dirname(legacyPagesDir)
   try {
@@ -2908,7 +2931,7 @@ async function migrateLegacyPages(legacyPagesDir: string, targetPagesDir: string
 }
 
 /** The message of a thrown value, for a warning line. */
-function errorText(error: unknown): string {
+export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -2917,7 +2940,7 @@ function errorText(error: unknown): string {
 /* -------------------------------------------------------------------------- */
 
 /** What identifies one page's cache entry: its directory, the input and the settings. */
-interface PageCache {
+export interface PageCache {
   dir: string
   inputKey: string
   dpi: number
@@ -2930,7 +2953,7 @@ interface PageCache {
  * Every field is written by {@link writeCache}, so an entry that reaches the
  * caller has all of them; `cacheProblem()` is what proves that.
  */
-interface CacheEntry {
+export interface CacheEntry {
   version: number
   dpi: number
   model: string
@@ -3069,6 +3092,55 @@ function cacheProblem(payload: unknown, cache: PageCache, pageIndex: number): st
 }
 
 /* -------------------------------------------------------------------------- */
+/* Page-cache seam for the agent-driven page service                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Write one page entry from the page service.
+ *
+ * The agent-driven tools (`pdf2epub_submit`) own the page record themselves and
+ * have no `TranscribeOutcome`; this writes the same payload `writeCache()` does,
+ * so a page produced through the service and a page produced by `runConversion`
+ * are interchangeable cache hits.
+ *
+ * @param cache - cache identity (directory, input fingerprint, dpi, model).
+ * @param pageIndex - 0-based page index.
+ * @param page - the validated page record.
+ * @param ledger - spend recorded for the page (zeros in service mode).
+ * @param furniture - furniture hints the page contributed.
+ */
+export async function writePageEntry(
+  cache: PageCache,
+  pageIndex: number,
+  page: PageRecord,
+  ledger: Partial<Ledger>,
+  furniture: string[],
+): Promise<void> {
+  const payload = {
+    version: PROMPT_VERSION,
+    dpi: cache.dpi,
+    model: cache.model,
+    input: cache.inputKey,
+    page,
+    ledger,
+    furniture,
+  }
+  await writeFile(cacheFile(cache.dir, pageIndex), JSON.stringify(payload))
+}
+
+/**
+ * Read one page entry from the page service, with the same validation (and the
+ * same self-healing unlink) `runConversion` uses.
+ *
+ * @param cache - cache identity.
+ * @param pageIndex - 0-based page index.
+ * @returns the validated entry, or null.
+ */
+export async function readPageEntry(cache: PageCache, pageIndex: number): Promise<CacheEntry | null> {
+  return readCache(cache, pageIndex)
+}
+
+/* -------------------------------------------------------------------------- */
 /* Small helpers                                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -3132,7 +3204,7 @@ function resolveSessionId(explicit: unknown, bookId: string): string {
 }
 
 /** Derive a stable UUID-shaped identifier from the book hash. */
-function bookIdToUuid(hex: string): string {
+export function bookIdToUuid(hex: string): string {
   const body = (hex + '0'.repeat(32)).slice(0, 32)
   return `${body.slice(0, 8)}-${body.slice(8, 12)}-4${body.slice(13, 16)}-8${body.slice(17, 20)}-${body.slice(20, 32)}`
 }

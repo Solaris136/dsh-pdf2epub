@@ -8,7 +8,7 @@
  *
  * The sidebar panel and everything it used (job polling, model catalogue, the
  * file/directory pickers, the in-panel reading area) are GONE: conversion is
- * driven by the `pdf2epub` agent tool through the `pdf2epub` skill, batched and
+ * driven by the `pdf2epub_*` page tools through the `pdf2epub` skill, batched and
  * resumable, with no UI. The five Host routes the panel polled were deleted with
  * it, so the only HTTP this file still makes is the one below.
  *
@@ -2643,8 +2643,8 @@ loader.load({
       //
       // This is the only registration this plugin still makes. The panel that
       // used to be registered here (`main` + `sidebar.panellist`, both keyed by
-      // the retired `PANEL_ID`) is gone: conversion runs through the `pdf2epub`
-      // agent tool and the `pdf2epub` skill, not through a click.
+      // the retired `PANEL_ID`) is gone: conversion runs through the
+      // `pdf2epub_*` page tools and the `pdf2epub` skill, not through a click.
       //
       // The preview keeps its two independent fences, on purpose: Cordis rolls
       // back every effect `apply` already registered when `apply` throws

@@ -1,0 +1,407 @@
+/**
+ * Unit tests for the agent-driven page service (`src/service/`).
+ *
+ * The service is deliberately model-free, so the whole conversion can be driven
+ * here with a fake model answer: begin, page, submit, status and assemble run
+ * against a hand-built PDF, exactly as the main session would drive them.
+ *
+ * Run with `node dist-test/src/service/test.mjs` (part of `npm test`).
+ */
+
+import assert from 'node:assert/strict'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { inputFingerprint, readPageEntry, settingsFingerprint } from '../pipeline.js'
+import { parseRoute } from '../host/bridge.js'
+import type { ResolvedConfig } from '../types/plugin.js'
+import { apply } from '../../index.js'
+import { begin, page, status, submit, assemble } from './service.js'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
+const OUT = path.join(ROOT, '.out', 'service-test')
+
+/** One fixture page: text lines, optionally set in a large face to add ink. */
+type PageSpec = string[] | { lines: string[]; size?: number }
+
+function pageLines(spec: PageSpec): { lines: string[]; size: number } {
+  return Array.isArray(spec) ? { lines: spec, size: 24 } : { lines: spec.lines, size: spec.size ?? 24 }
+}
+
+/**
+ * Build a valid multi-page PDF by hand (Helvetica, one text line per entry).
+ *
+ * @param pages - text lines per page; an empty array makes a page with no ink.
+ * @returns PDF bytes.
+ */
+function buildPdf(pages: PageSpec[]): Buffer {
+  const pdfString = (value: string): string => `(${value.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')})`
+  const fontObject = 3
+  const objects = new Map<number, string>([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, `<< /Type /Pages /Kids [${pages.map((_, index) => `${4 + index * 2} 0 R`).join(' ')}] /Count ${pages.length} >>`],
+    [fontObject, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+  ])
+  pages.forEach((spec, index) => {
+    const { lines, size } = pageLines(spec)
+    const pageObject = 4 + index * 2
+    const contentObject = pageObject + 1
+    const content = lines
+      .map((line, row) => `BT /F1 ${size} Tf 72 ${700 - row * (size * 1.2)} Td ${pdfString(line)} Tj ET`)
+      .join('\n')
+      .concat('\n')
+    objects.set(pageObject, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.276 841.89] '
+      + `/Resources << /Font << /F1 ${fontObject} 0 R >> >> /Contents ${contentObject} 0 R >>`)
+    objects.set(contentObject, `<< /Length ${Buffer.byteLength(content, 'latin1')} >>\nstream\n${content}endstream`)
+  })
+  const total = objects.size
+  const parts = [Buffer.from('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n', 'latin1')]
+  let offset = parts[0].length
+  const offsets = new Array<number>(total + 1).fill(0)
+  for (let number = 1; number <= total; number += 1) {
+    const body = Buffer.from(`${number} 0 obj\n${objects.get(number)}\nendobj\n`, 'latin1')
+    offsets[number] = offset
+    parts.push(body)
+    offset += body.length
+  }
+  const xrefOffset = offset
+  let xref = `xref\n0 ${total + 1}\n0000000000 65535 f\r\n`
+  for (let number = 1; number <= total; number += 1) {
+    xref += `${String(offsets[number]).padStart(10, '0')} 00000 n\r\n`
+  }
+  xref += `trailer\n<< /Size ${total + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
+  parts.push(Buffer.from(xref, 'latin1'))
+  return Buffer.concat(parts)
+}
+
+/** A fake Host: attachments and the capability probe, no model calls. */
+function fakeHost(modalities: string[] = ['text', 'image']) {
+  let saved = 0
+  return {
+    attachments: {
+      async saveImage(input: { data: Uint8Array; mediaType: string }) {
+        saved += 1
+        return { id: `img-${saved}`, mediaType: input.mediaType, width: 595, height: 842, bytes: input.data.length }
+      },
+    },
+    llm: {
+      async resolveModelInfo() {
+        return { inputModalities: modalities }
+      },
+    },
+  }
+}
+
+const config: ResolvedConfig = {
+  primaryModel: '',
+  dpi: 150,
+  splitLevel: 2,
+  language: 'zh-CN',
+  footnotePlacement: 'chapter',
+  footnoteLinks: true,
+  textLayer: true,
+}
+
+/** Blocks for page N of the fixture book. */
+function blocksFor(pageNumber: number): unknown[] {
+  if (pageNumber === 1) return [{ type: 'h1', text: 'Chapter One' }, { type: 'p', text: 'Page one text.' }]
+  return [{ type: 'p', text: `Page ${pageNumber} text, long enough to be book content.` }]
+}
+
+const tests: Array<{ name: string; body: () => Promise<void> }> = []
+function test(name: string, body: () => Promise<void>): void {
+  tests.push({ name, body })
+}
+
+let pdf = ''
+let host = fakeHost()
+
+test('begin opens a run and reports every selected page as pending', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
+  assert.equal(started.pages, 3)
+  assert.equal(started.selectedPages, 3)
+  assert.equal(started.pendingPages, 3)
+  assert.equal(started.cachedPages, 0)
+  assert.equal(started.selection, null)
+  assert.ok(started.system.image.includes('转录器'))
+  assert.ok(started.system.text.includes('文本层'))
+  assert.ok(started.runId.startsWith('r1.'))
+  const progress = await status(host as never, config, started.runId)
+  assert.deepEqual([progress.cached, progress.pending, progress.failed], [0, 3, 0])
+  assert.equal(progress.ready, false)
+  assert.deepEqual(progress.nextPages, [1, 2, 3])
+})
+
+test('a page with a trustworthy text layer needs no image', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
+  const first = await page(host as never, config, started.runId, 1)
+  assert.equal(first.mode, 'text')
+  assert.equal(first.image, undefined)
+  assert.ok(first.prompt?.includes('Chapter One'))
+})
+
+test('submit caches an accepted page and page() replays it without an image', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
+  const first = await page(host as never, config, started.runId, 1)
+  const accepted = await submit(host as never, config, {
+    runId: started.runId,
+    page: 1,
+    blocks: blocksFor(1),
+    image: first.image === undefined ? undefined : { width: first.image.width, height: first.image.height, bytes: first.image.bytes },
+  })
+  assert.equal(accepted.accepted, true)
+  assert.equal(accepted.cached, false)
+  assert.deepEqual(accepted.issues, [])
+
+  const again = await page(host as never, config, started.runId, 1)
+  assert.equal(again.cached, true)
+  assert.equal(again.mode, 'none')
+  assert.equal(again.record?.source, 'text-layer')
+
+  const progress = await status(host as never, config, started.runId)
+  assert.equal(progress.cached, 1)
+  assert.equal(progress.pending, 2)
+})
+
+test('a rejected page is not cached, is reported failed, and comes back with a retry note', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
+  await submit(host as never, config, { runId: started.runId, page: 1, blocks: blocksFor(1) })
+  const rejected = await submit(host as never, config, { runId: started.runId, page: 2, blocks: [] })
+  assert.equal(rejected.accepted, false)
+  assert.ok(rejected.issues.length > 0)
+  assert.ok((rejected.retryNote ?? '').includes('上一次转录没有通过校验'))
+
+  const progress = await status(host as never, config, started.runId)
+  assert.equal(progress.failed, 1)
+  assert.deepEqual(progress.failedPages.map(entry => entry.page), [2])
+  const again = await page(host as never, config, started.runId, 2)
+  assert.equal(again.cached, false)
+})
+
+test('an explicitly image-only route is refused at begin', async () => {
+  const textOnly = fakeHost(['text'])
+  await assert.rejects(
+    () => begin(textOnly as never, config, { input: pdf, model: 'test/vision', outputDir: OUT }),
+    /does not accept image input/,
+  )
+})
+
+test('assemble refuses a run with holes, then writes the book when every page is cached', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
+  await submit(host as never, config, { runId: started.runId, page: 1, blocks: blocksFor(1) })
+  const refused = await assemble(host as never, config, started.runId)
+  assert.equal(refused.ok, false)
+  assert.deepEqual(refused.missingPages, [2, 3])
+
+  for (const pageNumber of [2, 3]) {
+    const input = await page(host as never, config, started.runId, pageNumber)
+    assert.equal(input.mode, 'image')
+    assert.ok(input.image !== undefined, 'an image page must carry an image block')
+    const accepted = await submit(host as never, config, {
+      runId: started.runId,
+      page: pageNumber,
+      blocks: blocksFor(pageNumber),
+      image: { width: input.image.width, height: input.image.height, bytes: input.image.bytes },
+    })
+    assert.equal(accepted.accepted, true)
+  }
+  const progress = await status(host as never, config, started.runId)
+  assert.equal(progress.ready, true)
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  assert.ok(assembled.epubPath !== undefined)
+  assert.ok(assembled.reportPath !== undefined)
+  assert.ok(assembled.bookJsonPath !== undefined)
+  const report = JSON.parse(await readFile(assembled.reportPath as string, 'utf8'))
+  assert.equal(report.schema, 'dsh-pdf2epub/report@1')
+  assert.equal(report.book.pages, 3)
+  assert.equal(report.stats.pagesFailed, 0)
+  assert.equal(report.tokens.estimated, true)
+  assert.ok(report.warnings.some((line: string) => line.includes('token usage is not observable')))
+  const epub = await readFile(assembled.epubPath as string)
+  assert.ok(epub.length > 1000)
+  const book = JSON.parse(await readFile(assembled.bookJsonPath as string, 'utf8'))
+  assert.ok(book.chapters.length >= 1)
+})
+
+test('a second begin reuses the page cache without any submit', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
+  assert.equal(started.cachedPages, 3)
+  assert.equal(started.pendingPages, 0)
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  assert.equal(assembled.chapters, 1)
+})
+
+test('a page selection limits what can be transcribed and what enters the book', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', pages: '2-3', outputDir: OUT })
+  assert.equal(started.selectedPages, 2)
+  await assert.rejects(() => page(host as never, config, started.runId, 1), /not in this run's selection/)
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  const book = JSON.parse(await readFile(assembled.bookJsonPath as string, 'utf8'))
+  const html = book.chapters.map((chapter: { html: string }) => chapter.html).join('\n')
+  assert.ok(!html.includes('Page one text.'))
+  assert.ok(html.includes('Page 2 text'))
+})
+
+test('a review answer is kept as the medoid and reported as cross-reviewed', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/review', outputDir: OUT })
+  const accepted = await submit(host as never, config, {
+    runId: started.runId,
+    page: 1,
+    blocks: blocksFor(1),
+    reviews: [
+      { blocks: blocksFor(1) },
+      { blocks: [{ type: 'p', text: 'A different reading of page one.' }] },
+    ],
+  })
+  assert.equal(accepted.accepted, true)
+  const info = await stat(pdf)
+  const cache = {
+    dir: path.join(started.bookDir, 'pages', settingsFingerprint(150, parseRoute('test/review'))),
+    inputKey: inputFingerprint(pdf, info),
+    dpi: 150,
+    model: 'test/review',
+  }
+  const entry = await readPageEntry(cache, 0)
+  assert.ok(entry !== null)
+  assert.equal(entry?.page.reviewed, true)
+  assert.ok((entry?.page.agreement ?? 0) > 0)
+})
+
+test('textLayer:false forces the image path even for a typeset page', async () => {
+  const started = await begin(host as never, config, {
+    input: pdf, model: 'test/image-only', pages: '1', textLayer: false, outputDir: OUT,
+  })
+  const first = await page(host as never, config, started.runId, 1)
+  assert.equal(first.mode, 'image')
+  assert.ok(first.image !== undefined)
+})
+
+test('textLayer:false does not replay a page cached from the text layer', async () => {
+  const warm = await begin(host as never, config, { input: pdf, model: 'test/switch', pages: '1', outputDir: OUT })
+  assert.equal((await page(host as never, config, warm.runId, 1)).mode, 'text')
+  await submit(host as never, config, { runId: warm.runId, page: 1, blocks: blocksFor(1) })
+
+  const off = await begin(host as never, config, {
+    input: pdf, model: 'test/switch', pages: '1', textLayer: false, outputDir: OUT,
+  })
+  const pageOff = await page(host as never, config, off.runId, 1)
+  assert.equal(pageOff.cached, false)
+  assert.equal(pageOff.mode, 'image')
+  const progress = await status(host as never, config, off.runId)
+  assert.equal(progress.cached, 0)
+})
+
+test('a visually blank page is accepted as blank and cached', async () => {
+  const blankPdf = path.join(OUT, 'blank.pdf')
+  await writeFile(blankPdf, buildPdf([
+    ['Chapter One', 'Some real content on the first page.'],
+    [],
+  ]))
+  const started = await begin(host as never, config, { input: blankPdf, model: 'test/vision', outputDir: OUT })
+  await submit(host as never, config, { runId: started.runId, page: 1, blocks: [{ type: 'h1', text: 'Chapter One' }, { type: 'p', text: 'Some real content on the first page.' }] })
+  const blank = await submit(host as never, config, { runId: started.runId, page: 2, blocks: [] })
+  assert.equal(blank.accepted, true)
+  assert.equal(blank.blank, true)
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  const report = JSON.parse(await readFile(assembled.reportPath as string, 'utf8'))
+  assert.equal(report.stats.pagesBlank, 1)
+})
+
+test('a figure with a bbox is cropped and embedded', async () => {
+  const figurePdf = path.join(OUT, 'figure.pdf')
+  await writeFile(figurePdf, buildPdf([
+    ['Chapter One', 'Figure page text.'],
+    ['Page two.'],
+  ]))
+  const started = await begin(host as never, config, { input: figurePdf, model: 'test/figure', outputDir: OUT })
+  await submit(host as never, config, {
+    runId: started.runId,
+    page: 1,
+    blocks: [
+      { type: 'p', text: 'Figure page text.' },
+      { type: 'figure', text: 'Figure 1. A caption.', bbox: [0.1, 0.1, 0.9, 0.5] },
+    ],
+  })
+  await submit(host as never, config, { runId: started.runId, page: 2, blocks: [{ type: 'p', text: 'Page two.' }] })
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  const report = JSON.parse(await readFile(assembled.reportPath as string, 'utf8'))
+  assert.equal(report.stats.figuresExtracted, 1)
+})
+
+test('the tool layer registers five tools and drives a whole conversion', async () => {
+  const registered: Array<Record<string, any>> = []
+  const ctx = {
+    attachments: host.attachments,
+    llm: host.llm,
+    tools: {
+      register(definition: Record<string, any>) {
+        registered.push(definition)
+        return () => {}
+      },
+    },
+    webServer: { register() { return () => {} } },
+    connection: {},
+    effect(callback: () => unknown) { return callback() },
+  }
+  apply(ctx as never, config)
+  assert.deepEqual(registered.map(tool => tool.name), [
+    'pdf2epub_begin', 'pdf2epub_status', 'pdf2epub_page', 'pdf2epub_submit', 'pdf2epub_assemble',
+  ])
+  const byName = new Map(registered.map(tool => [tool.name, tool] as const))
+  const start = await byName.get('pdf2epub_begin')!.execute(
+    { input: pdf, model: 'test/tool', pages: '1-2', outputDir: OUT }, {},
+  ) as any
+  const runId = start.runId
+
+  const first = await byName.get('pdf2epub_page')!.execute({ runId, page: 1 }, {}) as any
+  const firstContent = byName.get('pdf2epub_page')!.output.render({}, first) as any[]
+  assert.equal(firstContent[0].type, 'text')
+  const second = await byName.get('pdf2epub_page')!.execute({ runId, page: 2 }, {}) as any
+  const secondContent = byName.get('pdf2epub_page')!.output.render({}, second) as any[]
+  assert.equal(secondContent[0].type, 'image')
+
+  const submitted = await byName.get('pdf2epub_submit')!.execute(
+    { runId, page: 1, blocks: blocksFor(1) }, {},
+  ) as any
+  assert.equal(submitted.accepted, true)
+  await byName.get('pdf2epub_submit')!.execute({ runId, page: 2, blocks: blocksFor(2) }, {})
+  const progress = await byName.get('pdf2epub_status')!.execute({ runId }, {}) as any
+  assert.equal(progress.cached, 2)
+  assert.equal(progress.ready, true)
+  const assembled = await byName.get('pdf2epub_assemble')!.execute({ runId }, {}) as any
+  assert.equal(assembled.ok, true)
+})
+
+async function main(): Promise<void> {
+  await rm(OUT, { recursive: true, force: true })
+  await mkdir(OUT, { recursive: true })
+  pdf = path.join(OUT, 'book.pdf')
+  await writeFile(pdf, buildPdf([
+    ['Chapter One', 'Page one text.'],
+    // Ten huge glyphs: plenty of ink for the blank-page measure, but below the
+    // 20-character floor, so the page still takes the image path.
+    { lines: ['MMMMMMMMMM'], size: 220 },
+    { lines: ['NNNNNNNNNN'], size: 220 },
+  ]))
+  let failed = 0
+  for (const { name, body } of tests) {
+    try {
+      await body()
+      console.log(`PASS  ${name}`)
+    } catch (error) {
+      failed += 1
+      console.error(`FAIL  ${name}`)
+      console.error(error)
+    }
+  }
+  console.log(`\n${tests.length - failed}/${tests.length} service tests passed`)
+  if (failed > 0) process.exitCode = 1
+}
+
+await main()

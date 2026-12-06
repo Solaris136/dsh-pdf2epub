@@ -138,9 +138,13 @@ function main() {
   console.log(`转写：${num(stats.pagesTranscribed)} 页（文本层 ${num(stats.pagesFromTextLayer)}，复核 ${num(stats.pagesCrossReviewed)}）`
     + ` · 降级 ${num(stats.pagesDegraded)} · 失败 ${num(stats.pagesFailed)} · 空白 ${num(stats.pagesBlank)}`)
   console.log(`块：${num(stats.blocks)}（丢弃 ${num(stats.blocksDropped)}，插图 ${num(stats.figuresExtracted)}）`)
-  console.log(`token：输入 ${num(tokens.input)} · 输出 ${num(tokens.output)} · 合计 ${num(tokens.total)}`
-    + ` · 调用 ${num(tokens.calls)} · 缓存复用 ${num(tokens.reused?.total)}`)
-  console.log(`耗时：${duration(report.timing?.totalMs)} · 本批缓存命中 ${num(cachedCount)} 页 / 新转 ${num(Math.max(0, pages.length - cachedCount))} 页`)
+  // Agent-driven runs cannot see model usage: transcription happened in the
+  // caller's sessions, so the report's counters stay at zero by design.
+  const tokensObservable = typeof tokens.total === 'number' && tokens.total > 0
+  console.log(tokensObservable
+    ? `token：输入 ${num(tokens.input)} · 输出 ${num(tokens.output)} · 合计 ${num(tokens.total)} · 调用 ${num(tokens.calls)}`
+    : 'token：不可观测（转写在 agent 会话里，报告的计数器为 0；用每页字符数做质量检查）')
+  console.log(`耗时：${duration(report.timing?.totalMs)} · 装配时页缓存 ${num(cachedCount)} 页 / 本次选中 ${num(pages.length)} 页`)
   if (Array.isArray(report.models?.reviewers) && report.models.reviewers.length > 0) {
     console.log(`模型：${report.models.primary ?? '(unknown)'} + 复核 ${report.models.reviewers.join(', ')}`)
   }
@@ -171,22 +175,22 @@ function main() {
   const start = args.from ?? last + 1
   if (start > documentPages) {
     console.log(`已覆盖到第 ${num(last)} 页（全书 ${num(documentPages)} 页）。`)
-    console.log(`收尾装配：pages:"1-${documentPages}" —— 全命中缓存，零模型调用，出最终 EPUB。`)
+    console.log(`收尾：pdf2epub_begin(pages:"1-${documentPages}")，再 pdf2epub_assemble —— 全命中缓存，零模型调用。`)
     return
   }
   const end = Math.min(documentPages, start + args.batch - 1)
   const remaining = Math.max(0, documentPages - last)
-  console.log(`下一批：pages:"${start}-${end}"  （剩余 ${num(remaining)} 页，每批 ${num(args.batch)} 页 ≈ ${Math.ceil(remaining / args.batch)} 批）`)
+  console.log(`下一批：pdf2epub_begin(pages:"${start}-${end}")  （剩余 ${num(remaining)} 页，每批 ${num(args.batch)} 页 ≈ ${Math.ceil(remaining / args.batch)} 批）`)
   console.log(`本轮合计覆盖到第 ${num(Math.min(documentPages, end))} 页。`)
   if (failed.length > 0) {
-    // 一条 pages 表达式就能同时覆盖「新页」和「失败页」：页选择不进缓存键，
-    // 混在一批里只是把重试点顺路带上，不会污染缓存。
+    // A page expression can carry the new pages and the failed ones together;
+    // the page cache is not keyed by the batch, so retries ride along free.
     const retry = pageExpression(failed.map(page => page.page))
     const withRetry = start <= end ? `${retry},${start}-${end}` : retry
     console.log(`带上重试一起转：pages:"${withRetry}"`)
   }
   if (remaining > 0) {
-    console.log('全部转完后：pages:"1-' + documentPages + '" 收尾装配（零模型调用）。')
+    console.log('全部转完后：pdf2epub_begin(pages:"1-' + documentPages + '") + pdf2epub_assemble 收尾（零模型调用）。')
   }
 }
 

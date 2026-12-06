@@ -5,8 +5,8 @@ name: CI
 # below are the evidence behind it.
 #
 #   static  TypeScript build / syntax / manifest / locale parity / npm-pack allowlist
-#   test    the five compiled `npm test` scripts (PDF smoke + four suites) and the
-#           nine `npm run test:harness` scripts, on Linux (Node 20, 22, 24) and
+#   test    the six compiled `npm test` scripts (PDF smoke + five suites) and the
+#           seven `npm run test:harness` scripts, on Linux (Node 20, 22, 24) and
 #           Windows (Node 24)
 #   ci-ok   aggregate gate, the only required status check
 #

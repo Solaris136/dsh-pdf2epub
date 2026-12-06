@@ -338,17 +338,6 @@ const JOIN_CAUSE =
   '而 continues 标记又让模型抄不到证据。被拒绝的续接要计入 rejectedJoins 并保留标记'
 
 /**
- * A `toc` block is a printed contents list, not verse: it needs a real
- * `nav`/`ol`/`li` structure, no leader dots, the printed page number in its own
- * span, the indentation as `class="toc-N"`, and a single `nav` when the list
- * spans a page break.
- */
-const TOC_CAUSE =
-  '回归提示：toc 不能按 verse 渲染。要输出 <nav class="toc" epub:type="toc"><ol><li>，' +
-  '去掉引导点、把行尾阿拉伯数字页码放进 .toc-page、按行首缩进写 class="toc-N"，' +
-  '并把连续的多个 toc 块合并成一个 <nav>（目录跨页是常事）'
-
-/**
  * The printed contents page is transcribed on its own, with no chapter context, so
  * the model slips there: 14 entries of 《巴布尔回忆录》's contents page read
  * `回忆八九九年(…)的事件` while the chapter itself is titled `回历八九九年(…)的事件`.

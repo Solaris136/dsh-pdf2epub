@@ -60,14 +60,6 @@ function createReact() {
   return { React, begin() { cursor = 0 } }
 }
 
-/** Text content of a recorded element tree. */
-function textOf(node) {
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (node === null || node === undefined || typeof node !== 'object') return ''
-  const own = node.children.filter(child => typeof child === 'string').join('')
-  return own + node.children.map(textOf).join('')
-}
-
 /**
  * The parts of `LocaleRuntime` this check depends on: typed dictionary
  * registration with the single-occupant rule, and a bound translator that
@@ -174,7 +166,7 @@ function boot(options: any = {}) {
       return typeof dispose === 'function' ? dispose : () => {}
     },
     slots: {
-      inject(name, callback) { return callback() },
+      inject(_name, callback) { return callback() },
       register(slotOptions, component) {
         registrations.push({ options: slotOptions, component })
         return () => {}

@@ -4,13 +4,6 @@
  */
 
 /** Structural block kinds a page may produce. */
-export type BlockType =
-  | 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6'
-  | 'p' | 'verse' | 'quote' | 'code' | 'toc' | 'address' | 'list'
-  | 'table' | 'figure' | 'caption' | 'footnote' | 'unknown'
-  | 'header' | 'footer' | 'page-number' | 'watermark'
-
-/** Structural block kinds a page may produce. */
 export const BLOCK_TYPES: ReadonlySet<string> = new Set([
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
   'p', 'verse', 'quote', 'code', 'toc', 'address', 'list',

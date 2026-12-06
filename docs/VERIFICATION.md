@@ -117,7 +117,7 @@ Slack token）、**无**邮箱、**无**硬编码 `Bearer`。
 ## 4. 真实 DSH GUI 活体验收（desktop profile，`http://127.0.0.1:53061`）
 
 > 本节是当时的快照。**侧边栏面板已退役**（第 3–5 条描述的那套 UI 不再注册），
-> 现在只剩第 6 条的 `.epub` 预览；转换入口是 `pdf2epub` 工具 + `skills/pdf2epub` 流程。
+> 现在只剩第 6 条的 `.epub` 预览；转换入口是 `pdf2epub_*` 五个页服务工具 + `skills/pdf2epub` 调度流程。
 > 保留原文是为了记录当初验证过什么，不是当前的操作手册。
 
 1. **插件加载**：`plugin_manager` 的 `install_bundle` 返回 `application: applied`，profile 内以符号链接装为 `dsh-pdf2epub@0.1.0`。
@@ -140,6 +140,6 @@ Slack token）、**无**邮箱、**无**硬编码 `Bearer`。
 | 3. `private: true` + `files` 收整个 `docs` | 去掉 `private`；`files` 保留 `docs` 目录但内部件已移出，另补 `repository`/`engines`/`scripts` |
 | 4. `mupdf` 是 AGPL-3.0-or-later | 新增 `NOTICE` 声明第三方组件许可；README「许可证」写明核心依赖是 AGPL-3.0-or-later、再分发含该依赖的产物须遵守 AGPL、渲染后端可用 `src/pdf/index.js` 单点替换 |
 
-`npm test` 4 套 + `npm run test:harness` 7 套全绿（移植前的旧套数；现在分别是 5 套与 9 套），断言数与 §1 一致（51 / 30 / 30 / 7 场景 71 检查；34 / 18 / 16 / 5 / 11 / 10 / 76）。
+`npm test` 4 套 + `npm run test:harness` 7 套全绿（移植前的旧套数；现在分别是 6 套与 7 套），断言数与 §1 一致（51 / 30 / 30 / 7 场景 71 检查；34 / 18 / 16 / 5 / 11 / 10 / 76）。
 
 仍未覆盖：`npm pack` 清单实测（同 §4）；`npm test` 里的 `test/e2e.mjs` 仍要求 `.out/test*.pdf` 已存在，首次跑之前需先执行 `node src/pdf/smoke.mjs`。

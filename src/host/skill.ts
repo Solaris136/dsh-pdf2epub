@@ -1,15 +1,15 @@
 /**
  * The bundled `pdf2epub` skill, mounted into the Host's skill registry.
  *
- * The plugin's only entry point is the `pdf2epub` agent tool, and a big book has
- * to be converted in batches (the tool is synchronous, and a 765-page book is a
- * two-hour call). That workflow - sample, batch, read the report, retry the
- * failed pages, assemble once - lives in `skills/pdf2epub/SKILL.md` so it is a
- * named skill the agent loads, not prose it has to be told every session.
+ * The plugin's tools are a deterministic page service; the model work happens in
+ * agent turns. That workflow - decide how many subagents to start, give each a
+ * page range, retry the pages the sentinels reject, and assemble once every
+ * selected page is cached - lives in `skills/pdf2epub/SKILL.md` so it is a named
+ * skill the agent loads, not prose it has to be told every session.
  *
  * Skills are NOT auto-discovered from a package's `skills/` directory: the Host
  * asks the registered providers, so the plugin has to mount one itself. Failing
- * to mount costs the skill and nothing else - the tool still works - which is
+ * to mount costs the skill and nothing else - the tools still work - which is
  * why every step here swallows its error into a warning.
  *
  * The registry contract, as the Host's `skills` service applies it:

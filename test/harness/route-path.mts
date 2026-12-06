@@ -86,7 +86,6 @@ const RELATIVE_TAIL = path.relative(EFFECTIVE_DIRECTORY, SAMPLE).split(path.sep)
 /* -------------------------------------------------------------------------- */
 
 const recorded = { routes: [], effects: [], lookups: [] }
-let cwdAtCall = ''
 
 const ctx = {
   effect(callback) {
@@ -117,7 +116,6 @@ const ctx = {
     if (name === 'sessions') {
       return {
         get(id) {
-          cwdAtCall = process.cwd()
           if (id === SESSION_ID) return { id, header: { id, cwd: ROOT } }
           // Recorded in ROOT, moved to MOVED_DIRECTORY after creation.
           if (id === MOVED_SESSION_ID) return { id, header: { id, cwd: ROOT } }
@@ -139,7 +137,7 @@ const ctx = {
   },
 }
 
-server.registerRoutes(ctx, {})
+server.registerRoutes(ctx)
 
 const route = recorded.routes.find(candidate => candidate.path === EPUB)
 assert.ok(route !== undefined, `route ${EPUB} must be registered`)
@@ -280,7 +278,7 @@ const bareCtx = {
   webServer: { register(candidate) { bareRoutes.push(candidate); return () => {} } },
   effect(callback) { const dispose = callback(); return typeof dispose === 'function' ? dispose : () => {} },
 }
-server.registerRoutes(bareCtx, {})
+server.registerRoutes(bareCtx)
 const bareRoute = bareRoutes.find(candidate => candidate.path === EPUB)
 const fallbackAnswer = await bareRoute.resource({
   headers: { host: TRUSTED_HOST },
@@ -291,7 +289,7 @@ ok('6b no workingDirectory service -> header.cwd fallback still answers 200')
 
 // The seam: replace the lookup, observe it is used, then restore the default.
 const stubCalls = []
-server.setSessionDirectoryLookup((serviceCtx, sessionId) => {
+server.setSessionDirectoryLookup((_serviceCtx, sessionId) => {
   stubCalls.push(sessionId)
   return { directory: MOVED_DIRECTORY }
 })

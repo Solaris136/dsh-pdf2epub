@@ -111,6 +111,8 @@ const REQUIRED = [
   'cordis.patch.yml',
   'icon.svg',
   'dist/src/pipeline.js',
+  'dist/src/service/service.js',
+  'dist/src/service/run.js',
   'dist/src/pdf/index.js',
   'dist/src/model/assemble.js',
   'dist/src/model/prompt.js',

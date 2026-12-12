@@ -22,7 +22,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import { buildEpub } from '../epub/build.js'
@@ -76,6 +76,7 @@ import {
 } from '../pipeline.js'
 import type { ModelRoute } from '../types/host.js'
 import type { FootnotePlacement, ResolvedConfig } from '../types/plugin.js'
+import { currentOcrKey, syncOcrCredentials } from '../host/ocr-credentials.js'
 import {
   allocateRun,
   readOutcome,
@@ -145,6 +146,41 @@ function pageTextOnly(settings: RunSettings, baseline: { blocks: PdfBlock[]; tex
 }
 
 /**
+ * Whether a scanned page can be read through the OCR API in this run.
+ *
+ * The page service never calls OCR: the agent renders the pages and runs
+ * `ocr-source.py`, because a whole book's pages through a cloud service is the
+ * same kind of long-running work as reading them with a model, and blocking a
+ * tool call on it would be the wrong shape. What the agent cannot guess is
+ * whether a key exists, so `begin` reports exactly that - never the key.
+ *
+ * A key set on the plugin page is the only route - there is no environment
+ * variable to drift out of sync with what the page shows.
+ *
+ * @param config - resolved plugin settings.
+ * @returns readiness plus one line of guidance.
+ */
+function beginOcr(config: ResolvedConfig): { ready: boolean; note: string } {
+  // The key is volatile: read it through its live handle and refresh the file the
+  // OCR script reads, so an edit made after the plugin started still lands before
+  // the agent runs `ocr-source.py`.
+  const key = currentOcrKey(config)
+  syncOcrCredentials(key)
+  if (key !== '') {
+    return {
+      ready: true,
+      note: 'scans: run render-pages.mjs then ocr-source.py and submit the blocks; '
+        + 'pdf2epub_page would otherwise hand you the page image',
+    }
+  }
+  return {
+    ready: false,
+    note: 'no OCR API key yet: a scanned page comes back from pdf2epub_page as an image to transcribe '
+      + '(set the key on the plugin page to switch scans to OCR)',
+  }
+}
+
+/**
  * Deterministic running-head hints for the whole run.
  *
  * The old pipeline seeded these from the first few serial pages. Agent-driven
@@ -201,6 +237,34 @@ function cacheOf(settings: RunSettings): PageCache {
     inputKey: settings.inputKey,
     dpi: settings.dpi,
     model: settings.model,
+  }
+}
+
+/**
+ * Drop one page entry, so the page can be transcribed again.
+ *
+ * The cache is otherwise append-only: `submit` treats a cached page as final,
+ * which is exactly what lets a run be resumed without paying twice, and exactly
+ * what made a single mis-read character unfixable from the tool surface. Only the
+ * deliberate `redo` of {@link page} calls this.
+ *
+ * The five-digit filename is the convention `cacheFile()` in `../pipeline.js`
+ * writes. It is repeated here instead of exported from there because this module
+ * is loaded through a cache-busting URL while `pipeline.js` is not: a new export
+ * there would only reach a running plugin after a process restart. The service
+ * test drives the redo path end to end, so the two conventions drifting apart
+ * fails a test rather than a book.
+ *
+ * @param cache - cache identity.
+ * @param pageIndex - 0-based page index.
+ * @returns true when an entry was removed.
+ */
+async function forgetPage(cache: PageCache, pageIndex: number): Promise<boolean> {
+  try {
+    await unlink(path.join(cache.dir, `${String(pageIndex + 1).padStart(5, '0')}.json`))
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -263,6 +327,15 @@ export interface BeginResult {
    */
   system: { image: string; text: string }
   furniture: string[]
+  /**
+   * How a scan will be read in this run.
+   *
+   * The page service never calls OCR itself - it only says whether an API key is
+   * configured, so the agent knows whether a scanned page should go through
+   * render + OCR first or straight to the vision model. The key itself is
+   * deliberately absent: this object is model context.
+   */
+  ocr: { ready: boolean; note: string }
   warnings: string[]
   createdAt: string
 }
@@ -408,6 +481,9 @@ export async function begin(
       selection: selection.info,
       system: { image: imageSystem, text: textSystem },
       furniture,
+      // A token from the plugin page or from the environment both count; the
+      // engine has to be switched on either way.
+      ocr: beginOcr(config),
       warnings,
       createdAt: new Date(settings.createdAt).toISOString(),
     }
@@ -433,6 +509,11 @@ export interface StatusResult {
   ready: boolean
   failedPages: Array<{ page: number; failure: string | null; issues: string[] }>
   nextPages: number[]
+  /**
+   * The pending pages cut into `segment`-sized slices, ready to hand to a
+   * `workflow` fan-out. Empty when `segment` was not asked for.
+   */
+  segments: Array<{ from: number; to: number; pages: number[] }>
   pendingTotal: number
   model: string
   cacheKey: string
@@ -445,6 +526,9 @@ export interface StatusResult {
  * @param config - resolved settings.
  * @param runId - token from `begin`.
  * @param limit - cap on `nextPages`.
+ * @param segment - when 2..8, also cut the pending pages into slices that size
+ *   (a slice is one `pdf2epub_page` / `pdf2epub_submit` batch, i.e. one subagent's
+ *   whole work).
  * @returns counts and the first pending pages.
  */
 export async function status(
@@ -452,6 +536,7 @@ export async function status(
   _config: ResolvedConfig,
   runId: string,
   limit = 100,
+  segment = 0,
 ): Promise<StatusResult> {
   const settings = await readRun(runId)
   const cache = cacheOf(settings)
@@ -462,6 +547,7 @@ export async function status(
   const failedPages: StatusResult['failedPages'] = []
   const nextPages: number[] = []
   const cap = Math.max(1, Math.min(500, Math.floor(limit) || 100))
+  const slice = Number.isInteger(segment) && segment >= 2 ? Math.min(8, segment) : 0
   for (const page of settings.selection) {
     const entry = usableCache(settings, await readPageEntry(cache, page - 1))
     if (entry !== null) {
@@ -478,6 +564,15 @@ export async function status(
     pending += 1
     if (nextPages.length < cap) nextPages.push(page)
   }
+  const segments: StatusResult['segments'] = []
+  if (slice > 0) {
+    for (let index = 0; index < nextPages.length; index += slice) {
+      const pages = nextPages.slice(index, index + slice)
+      // A page selection can have gaps (`pages:"3,9"`), so a slice is a page list,
+      // not a range: the end points stay as the readable label of the span.
+      segments.push({ from: pages[0], to: pages[pages.length - 1], pages })
+    }
+  }
   return {
     runId,
     pages: settings.pages,
@@ -490,6 +585,7 @@ export async function status(
     ready: cached === settings.selection.length,
     failedPages: failedPages.slice(0, 100),
     nextPages,
+    segments,
     pendingTotal: pending,
     model: settings.model,
     cacheKey: path.basename(settings.pageDir),
@@ -515,6 +611,23 @@ export interface PageResult {
   note?: string
 }
 
+/** Arguments that change how `pdf2epub_page` produces one page. */
+export interface PageOptions {
+  /**
+   * Drop the cached answer for this page first, so it is rendered and
+   * transcribed again. The only way to correct a page that is already in the
+   * book; a no-op flag on a page that was never cached.
+   */
+  redo?: boolean
+}
+
+/** What `pdf2epub_page` returns for a batch of pages. */
+export interface PageBatchResult {
+  runId: string
+  total: number
+  pages: PageResult[]
+}
+
 /**
  * Return one page's input package.
  *
@@ -534,11 +647,17 @@ export async function page(
   _config: ResolvedConfig,
   runId: string,
   pageNumber: number,
+  options: PageOptions = {},
 ): Promise<PageResult> {
   const settings = await readRun(runId)
   const page = assertSelected(settings, pageNumber)
   const pageIndex = page - 1
   const cache = cacheOf(settings)
+  // A redo is the one way a cached page becomes transcribable again. It drops the
+  // entry first, so every branch below - cached shortcut, text layer, render -
+  // takes the same path a never-seen page does. Without it the only way to correct
+  // one character was to edit the cache JSON by hand off the tool surface.
+  const redone = options.redo === true ? await forgetPage(cache, pageIndex) : false
   const entry = usableCache(settings, await readPageEntry(cache, pageIndex))
   if (entry !== null) {
     const record = entry.page
@@ -618,6 +737,43 @@ export async function page(
   } finally {
     pdf.close()
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* page (batch)                                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Return the input packages of several pages in one call.
+ *
+ * The transcription itself is unchanged - this only removes round trips. Each
+ * `page` call is a model turn, and a turn re-sends the whole conversation, so a
+ * twenty-page segment paid for its own context twenty times: six pages in one
+ * call and one `submitMany` after them cost two turns instead of twelve.
+ *
+ * Pages are produced in the order asked for, and a cached page inside the batch
+ * still comes back with `cached: true` and no image, exactly as it does alone.
+ *
+ * @param host - attachment service for the page images.
+ * @param config - resolved settings.
+ * @param runId - token from `begin`.
+ * @param pageNumbers - 1-based document pages, in reading order.
+ * @param options - `redo` drops each page from the cache before rendering it.
+ * @returns one result per page, in the order asked for.
+ */
+export async function pageMany(
+  host: ServiceHost,
+  config: ResolvedConfig,
+  runId: string,
+  pageNumbers: number[],
+  options: PageOptions = {},
+): Promise<PageBatchResult> {
+  const pages: PageResult[] = []
+  for (const pageNumber of pageNumbers) {
+    pages.push(await page(host, config, runId, pageNumber, options))
+  }
+  const total = pages.find(result => Number.isInteger(result.total))?.total ?? 0
+  return { runId, total, pages }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -851,6 +1007,61 @@ export async function submit(
     }
   } finally {
     pdf.close()
+  }
+}
+
+/** One page's answer inside a `pdf2epub_submit` batch. */
+export interface SubmitBatchEntry {
+  page: number
+  blocks: unknown[]
+  notes?: string
+  reviews?: ReviewInput[]
+  image?: { width?: number; height?: number; bytes?: number } | null
+}
+
+/** What `pdf2epub_submit` returns for a batch of pages. */
+export interface SubmitBatchResult {
+  /** True only when every page of the batch was accepted. */
+  accepted: boolean
+  /** True only when every page of the batch was already cached. */
+  cached: boolean
+  results: SubmitResult[]
+}
+
+/**
+ * Validate and cache several pages in one call.
+ *
+ * The counterpart of {@link pageMany}: one tool result carries the verdicts of a
+ * whole segment, so the agent needs one turn to answer six pages instead of six.
+ * Pages are submitted in the order given; a rejected page is reported inside
+ * `results` exactly as it would be alone, and the batch keeps going.
+ *
+ * @param host - unused; uniform seam.
+ * @param config - resolved settings.
+ * @param entries - one answer per page.
+ * @returns the batch verdict plus every page result.
+ */
+export async function submitMany(
+  host: ServiceHost,
+  config: ResolvedConfig,
+  runId: string,
+  entries: SubmitBatchEntry[],
+): Promise<SubmitBatchResult> {
+  const results: SubmitResult[] = []
+  for (const entry of entries) {
+    results.push(await submit(host, config, {
+      runId,
+      page: entry.page,
+      blocks: entry.blocks,
+      notes: entry.notes,
+      reviews: entry.reviews,
+      image: entry.image ?? null,
+    }))
+  }
+  return {
+    accepted: results.every(result => result.accepted),
+    cached: results.length > 0 && results.every(result => result.cached),
+    results,
   }
 }
 

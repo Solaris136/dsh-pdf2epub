@@ -174,14 +174,20 @@ ok('1  five page-service tools register', TOOL_NAMES.join(', '))
 const byName = new Map(recorded.tools.map(tool => [tool.name, tool]))
 assert.deepEqual(byName.get('pdf2epub_begin').parameters.required, ['input'])
 assert.deepEqual(byName.get('pdf2epub_status').parameters.required, ['runId'])
-assert.deepEqual(byName.get('pdf2epub_page').parameters.required, ['runId', 'page'])
-assert.deepEqual(byName.get('pdf2epub_submit').parameters.required, ['runId', 'page', 'blocks'])
+// "page" and "pages" are alternatives, and the host's schema subset has no
+// `anyOf`, so the schema cannot require either one; both tools enforce
+// exactly-one at call time instead (checked as 1h below).
+assert.deepEqual(byName.get('pdf2epub_page').parameters.required, ['runId'])
+assert.deepEqual(byName.get('pdf2epub_submit').parameters.required, ['runId'])
 assert.deepEqual(byName.get('pdf2epub_assemble').parameters.required, ['runId'])
 ok('1b tool parameter requirements match the contract')
 
 assert.deepEqual(byName.get('pdf2epub_assemble').output.schema.required, ['ok'])
 assert.ok(byName.get('pdf2epub_begin').output.schema.required.includes('runId'))
-assert.ok(byName.get('pdf2epub_page').output.schema.required.includes('mode'))
+// A call returns one page or a batch, so `mode` lives on the entries, not on the
+// envelope: the envelope always carries the run, the page count and its list.
+assert.ok(byName.get('pdf2epub_page').output.schema.required.includes('total'))
+assert.ok(byName.get('pdf2epub_page').output.schema.properties.pages.type === 'array')
 ok('1c each tool declares the canonical keys its caller reads')
 
 /* 1d. the bundled skill --------------------------------------------------- */
@@ -238,6 +244,16 @@ await assert.rejects(
   /not a run id/,
 )
 ok('1g status refuses a token that begin did not issue')
+
+await assert.rejects(
+  () => byName.get('pdf2epub_page').execute({ runId: 'not-a-run' }, {}),
+  /"page" or "pages"/,
+)
+await assert.rejects(
+  () => byName.get('pdf2epub_page').execute({ runId: 'not-a-run', page: 1, pages: [1] }, {}),
+  /not both/,
+)
+ok('1h page takes exactly one of "page" / "pages"')
 
 /* 2. the route table ------------------------------------------------------ */
 

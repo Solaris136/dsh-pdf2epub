@@ -35,14 +35,14 @@ const check = (label, fn) => {
  * @returns the loader call, the plugin object, and what `apply` recorded.
  */
 function boot(options: { previews?: boolean } = {}) {
-  /** Minimal platform `react`: enough for module evaluation, never rendered here. */
+  /** Minimal platform `react`: enough for module evaluation, and to render one tree once. */
   const react = {
-    createElement: (type, props) => ({ type, props }),
-    useState: value => [typeof value === 'function' ? value() : value, () => {}],
+    createElement: (type: any, props: any, ...children: any[]) => ({ type, props, children }),
+    useState: (value: any) => [typeof value === 'function' ? value() : value, () => {}],
     useEffect: () => {},
-    useRef: value => ({ current: value === undefined ? null : value }),
-    useCallback: fn => fn,
-    useMemo: fn => fn(),
+    useRef: (value: any) => ({ current: value === undefined ? null : value }),
+    useCallback: (fn: any) => fn,
+    useMemo: (fn: any) => fn(),
     Fragment: 'Fragment',
   }
   const required = []
@@ -92,6 +92,23 @@ function boot(options: { previews?: boolean } = {}) {
       assert.equal(typeof dispose, 'function', `effect "${label}" must return a disposer`)
       disposers.push(dispose)
       return () => {}
+    },
+    // `ctx.inject` is how the browser half waits for the configForms service; the
+    // stub runs the child immediately, like a Host that already serves it.
+    inject(names, callback) {
+      return callback(ctx)
+    },
+    // The bundle page reads its form from `configForms` during the first render,
+    // so the stub answers for this bundle's entry id and nothing else.
+    configForms: {
+      get(id: string) {
+        return id === 'dsh-pdf2epub'
+          ? {
+            getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }),
+            mutate: async () => true,
+          }
+          : undefined
+      },
     },
     locale: {
       registered: [],
@@ -147,7 +164,11 @@ plugin.apply(withPreview.ctx)
 
 check('3. apply registers no panel slot (the panel is retired)', () => {
   const names = withPreview.registrations.map(entry => entry.options.name)
-  assert.deepEqual(names, ['sidebar.right.tab.document'], 'only the reader body may register a slot')
+  assert.deepEqual(
+    names,
+    ['sidebar.right.tab.document', 'plugins.bundle.config'],
+    'the reader body and the bundle configuration page are the only slots',
+  )
   assert.equal(names.includes('main'), false, 'the main panel slot must not be registered')
   assert.equal(names.includes('sidebar.panellist'), false, 'the sidebar entry must not be registered')
 })
@@ -167,11 +188,85 @@ check('4. the reader body is the `.epub` preview, keyed and localised', () => {
   assert.equal(typeof meta.title, 'function')
 })
 
+check('4b. no row configuration page, so the bundle row is not a button', () => {
+  // The plugin manager renders a row's title as a button with a chevron only
+  // while `plugins.row.config` has an occupant for `<package>#<row id>`. The form
+  // lives on the bundle's page instead, so this absence is the feature: clicking
+  // the row must not navigate to a second copy of it.
+  assert.equal(
+    withPreview.registrations.some(entry => entry.options.name === 'plugins.row.config'),
+    false,
+    'a row page would make the plugin manager turn the row into a navigable button',
+  )
+})
+
 check('5. without a documentPreviews service the plugin still applies cleanly', () => {
   const bare = boot({ previews: false })
   assert.doesNotThrow(() => bare.plugin.apply(bare.ctx), 'a deployment without previews must not throw')
-  assert.deepEqual(bare.registrations, [], 'nothing registers when the service is absent')
+  // The settings page does not depend on the preview service, so it survives.
+  assert.deepEqual(
+    bare.registrations.map(entry => entry.options.name),
+    ['plugins.bundle.config'],
+    'only the preview half is skipped when previews are absent',
+  )
   assert.ok(bare.effects.includes('pdf2epub: dictionaries'), 'the dictionaries still ride ctx.effect')
+})
+
+check('4c. the bundle page carries the same field, keyed by package name', () => {
+  const bundle = withPreview.registrations.find(entry => entry.options.name === 'plugins.bundle.config')
+  assert.ok(bundle !== undefined, 'the bundle page section must register')
+  assert.equal(bundle.options.key, 'dsh-pdf2epub')
+  assert.equal(bundle.options.locale, 'pdf2epub')
+  assert.equal(typeof bundle.component, 'function')
+})
+
+/**
+ * Walk one element tree the way a renderer would, calling function components
+ * so a check can look at what a reader would actually get.
+ *
+ * @param node - element, array, text or `null`.
+ * @param out - accumulated `{ tag, props, text }` rows.
+ * @returns the rows.
+ */
+function renderTree(node: any, out: any[] = []): any[] {
+  if (node === null || node === undefined || typeof node === 'boolean') return out
+  if (Array.isArray(node)) {
+    for (const child of node) renderTree(child, out)
+    return out
+  }
+  if (typeof node !== 'object') {
+    out.push({ tag: '#text', props: {}, text: String(node) })
+    return out
+  }
+  if (typeof node.type === 'function') {
+    renderTree(node.type(node.props), out)
+    return out
+  }
+  out.push({ tag: node.type, props: node.props ?? {}, text: '' })
+  renderTree(node.children, out)
+  return out
+}
+
+check('4d. the configuration page renders the guide site as a clickable link', () => {
+  const page = withPreview.registrations[1].component as (props: any) => any
+  const nodes = renderTree(page({
+    view: 'page',
+    form: { state: { status: 'ready', value: {}, revision: 1, writable: true }, mutate: async () => true },
+  }))
+  const links = nodes.filter(node => node.tag === 'a')
+  assert.equal(links.length, 1, 'the site bar must render exactly one link')
+  assert.match(
+    String(links[0].props.href),
+    /^https:\/\/aistudio\.baidu\.com\/paddleocr$/i,
+    'the link must open the OCR model API application page',
+  )
+  assert.equal(links[0].props.target, '_blank', 'the link must open in a new tab')
+  assert.match(String(links[0].props.rel), /noopener/, 'a new tab must not keep an opener handle')
+  // A `dl` row means the address carries a label instead of floating on its own.
+  assert.equal(nodes.filter(node => node.tag === 'dt').length, 1, 'the site row must carry one label')
+  assert.equal(nodes.filter(node => node.tag === 'dd').length, 1, 'the site row must carry one value')
+  const link = nodes.find(node => node.tag === '#text' && node.text.includes('aistudio.baidu.com/paddleocr'))
+  assert.ok(link !== undefined, 'the link text must show the site address')
 })
 
 check('6. bundle is self-contained: no import, no relative require', () => {

@@ -88,7 +88,18 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 | `footnoteLinks` | boolean | `true` | — | 仅 `chapter` 生效：正文标记 ↔ 注文序号互链 |
 | `textLayer` | boolean | `true` | — | PDF 自带可信文本层时，从文本转写而不是渲染并上传页图（见「文本层快路径」） |
 | `language` | string | `zh-CN` | — | 写入 EPUB 的语言标记；也是注释小节标题的语言 |
+| `ocrApiKey` | string | 空 | — | 扫描件的 PaddleOCR API Key（免费）：[OCR 模型 API 申请页](https://aistudio.baidu.com/paddleocr) 开通后填到插件页这一项。只存本机，留空则扫描件仍走视觉模型 |
 | `outputDir` | string | 空（PDF 所在目录） | — | 产物根目录，不存在会自动创建 |
+
+`ocrApiKey` 在插件页填：设置 → 插件 → **dsh-pdf2epub**，页面中间就是这一栏（下面那条「OCR 模型 API 申请」就是申请入口）。保存后立即生效——Key 写进 `~/.dsh-pdf2epub/ocr-credentials.json`（0600）供 `ocr-source.py` 读取，工具输出里只有 `ready`，永远没有 Key。
+
+### 扫描件：怎么拿这个 Key
+
+1. 用百度账号登录 [AI Studio](https://aistudio.baidu.com/)。
+2. 在 [OCR 模型 API 申请页](https://aistudio.baidu.com/paddleocr) 开通服务，再到 [Access Token 页面](https://aistudio.baidu.com/account/accessToken) 创建一个访问令牌。
+3. 回到上面的插件页，把它粘进 **API Key**，点保存。
+
+额度、限流与错误码见[配额说明](https://ai.baidu.com/ai-doc/AISTUDIO/Xmjclapam)。填好之后 `pdf2epub_begin` 返回的 `ocr.ready` 为 `true`，扫描页会先被识别成「按阅读顺序排好的文字行」，模型只做结构化，不再逐页看图。
 
 `reviewModels`、`maxTokens`、`concurrency` 已删除：复核模型由主会话派子代理时指定，并发数就是它自己派多少个子代理。
 

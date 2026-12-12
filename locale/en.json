@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PDF to EPUB",
+    "description": "Splits a PDF into pages, has the model transcribe them in batches, and assembles a reflowable EPUB 3 beside the PDF; resumable at any page.",
+    "detail": "docs/DETAIL.md"
+  }
+}

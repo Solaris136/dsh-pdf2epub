@@ -24,6 +24,8 @@
     "dist",
     "cordis.patch.yml",
     "locale/*.json",
+    "docs/DETAIL.md",
+    "docs/DETAIL.zh.md",
     "skills",
     "icon.svg",
     "NOTICE"
@@ -57,7 +59,11 @@
     "fflate": "^0.8.3",
     "mupdf": "^1.28.6"
   },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": ">=3.18.4 <4"
+  },
   "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0",
     "@types/node": "^24.19.2",
     "@types/react": "^18.3.31",
     "typescript": "^5.9.3"

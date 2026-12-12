@@ -44,15 +44,20 @@ LTS 线，Windows 只跑 24 是因为 Windows 相关代码（路径折叠、平�
 - `locale/zh-CN.json` 与 `locale/en-US.json` 键集合一致，逐键 `{placeholder}` 集合一致。
 - 插件身份四处一致：`package.json` 的 `name`、`dist/index.js` 的 `export const name`、
   `cordis.patch.yml` 的 `id`、`package-lock.json` 的版本与 `package.json` 版本。
-- `exports` 每个目标、`files` 每个条目都真实存在；`files` 不允许点名 `test/`、`notes/`、`docs/`、
+- `exports` 每个目标、`files` 每个条目都真实存在；`files` 不允许点名 `test/`、`notes/`、
   `.out/`、`node_modules/`。
+- 插件页的详细介绍：`locale/zh.json` 与 `locale/en.json` 都声明 `meta.title`、`meta.description`、
+  `meta.detail`；`meta.detail` 指向的 `.md` 存在、在包内、且写进了 `files`，行数不超过 80
+  （插件页只读这一份，长手册留在 `README.md`）。
 - `dsh.bundle.patch` 指向存在的文件，`dsh.client.platform` 为 `web` 且 `inject` 非空。
 
 `test/ci/check-package.mts`（编译到 `dist-test/test/ci/check-package.mjs`）
 
 - 跑 `npm pack --dry-run --json`（不生成 tarball），读真实清单。
-- 17 个运行时条目必须在包里（`dist/index.js`、`dist/client.js`、`dist/src/**` 关键文件、locale、图标、`NOTICE` 等）。
-- 不允许混入 `src/`（未编译源码）、`test/`、`dist-test/`、`notes/`、`docs/`、`.github/`、`.out/`、`node_modules/`、`package-lock.json`、
+- 23 个运行时条目必须在包里（`dist/index.js`、`dist/client.js`、`dist/src/**` 关键文件、locale、
+  `docs/DETAIL*.md`、图标、`NOTICE` 等）。
+- 不允许混入 `src/`（未编译源码）、`test/`、`dist-test/`、`notes/`、`docs/`（`docs/DETAIL*.md` 除外，
+  它是插件页的详细介绍，属于运行时资源）、`.github/`、`.out/`、`node_modules/`、`package-lock.json`、
   PDF / EPUB / `.report.json` / `.book.json` / `.tgz`。
 - 包名版本与 `package.json` 一致，`dist/src/` 至少 10 个文件，清单里每个路径在工作树中存在。
 

@@ -18,8 +18,9 @@ import { fileURLToPath } from 'node:url'
 
 import { registerRoutes } from './src/host/server.js'
 import type { PluginContext } from './src/host/server.js'
+import { syncOcrCredentials, currentOcrKey } from './src/host/ocr-credentials.js'
 import { registerBundledSkill } from './src/host/skill.js'
-import type { FootnotePlacement, ResolvedConfig } from './src/types/plugin.js'
+import type { FootnotePlacement, ResolvedConfig, VolatileRef } from './src/types/plugin.js'
 
 /**
  * Cordis plugin name. Also the id this package registers itself under in
@@ -44,6 +45,7 @@ const CONFIG_DEFAULTS = Object.freeze({
   footnotePlacement: 'chapter',
   footnoteLinks: true,
   textLayer: true,
+  ocrApiKey: '',
 })
 
 /** Field ranges, restated here for the fallback path below. */
@@ -73,6 +75,8 @@ interface SchemaNode {
   description(text: string): SchemaNode
   min(value: number): SchemaNode
   max(value: number): SchemaNode
+  /** Mark the field editable in Settings without remounting the plugin. */
+  volatile(): SchemaNode
 }
 
 interface Schemastery {
@@ -129,13 +133,17 @@ function enumSchema(factory: Schemastery, values: readonly string[]): SchemaNode
  * they are no longer knobs a user has to set.
  */
 export const Config: SchemaNode | undefined = z === null ? undefined : z.object({
-  primaryModel: z.string().default('').description('Default model route for pdf2epub_begin, as provider/model. The beginning run refuses a route that does not accept image input.'),
-  dpi: z.natural().min(72).max(300).default(150).description('Page render DPI. Values above 150 are kept as requestedDpi but render at 150: the platform image projection downsamples a page, so extra DPI changes nothing the model sees.'),
-  splitLevel: z.natural().min(1).max(6).default(2).description('Heading level that starts a new chapter at assembly time.'),
+  primaryModel: z.string().default('').description('Default model route for pdf2epub_begin, as provider/model.'),
+  dpi: z.natural().min(72).max(300).default(150).description('Page render DPI (72-300).'),
+  splitLevel: z.natural().min(1).max(6).default(2).description('Heading level that starts a new chapter.'),
   language: z.string().default('zh-CN').description('Language tag written into the EPUB.'),
-  footnotePlacement: enumSchema(z, FOOTNOTE_PLACEMENTS).default('chapter').description('Where a page-bottom footnote goes: "chapter" collects every note in an endnotes section at the end of its chapter; "inline" leaves it where it was printed.'),
-  footnoteLinks: z.boolean().default(true).description('With footnotePlacement "chapter": link every marker in the text to its note and every note number back to the text.'),
-  textLayer: z.boolean().default(true).description('Let pdf2epub_page read a page from the PDF\'s own text layer instead of rendering and uploading its image, when that layer holds the book\'s text. Turn it off for a book whose layer is wrong in a way the automatic check cannot see.'),
+  footnotePlacement: enumSchema(z, FOOTNOTE_PLACEMENTS).default('chapter').description('Footnotes: "chapter" collects them at the chapter end, "inline" leaves them where they were printed.'),
+  footnoteLinks: z.boolean().default(true).description('Link footnote markers and their notes in both directions.'),
+  textLayer: z.boolean().default(true).description('Read a page from the PDF text layer when that layer holds the book text.'),
+  ocrApiKey: z.string().default('').volatile().description(
+    'PaddleOCR API key for scanned books (free): create one at https://aistudio.baidu.com/account/accessToken , then paste it here. '
+    + 'Stored locally; empty keeps scans on the vision model.',
+  ),
   outputDir: z.string().description('Output directory; defaults to the PDF\'s own directory.'),
 })
 
@@ -147,6 +155,27 @@ export const Config: SchemaNode | undefined = z === null ? undefined : z.object(
  */
 export function apply(ctx: PluginContext, config?: unknown): void {
   const settings = normalizeConfig(config)
+  if (Config === undefined) {
+    // A page with no schema renders nothing, and a silently blank settings page
+    // is the failure this plugin already shipped once - say it out loud.
+    ctx.logger?.warn?.('pdf2epub: @deepseek-ai/schemastery is missing, so the plugin page cannot render its settings')
+  }
+  // Persist the API key before anything can use it: the skill's command reads
+  // the file, and the tools only ever see `ready`.
+  syncOcrCredentials(currentOcrKey(settings), message => ctx.logger?.warn?.(message))
+
+  // A volatile edit updates the running reference without remounting the plugin,
+  // so `apply` does not run again: refresh the file from the event instead.
+  ctx.effect(() => {
+    const listen = (ctx as unknown as {
+      on?: (name: string, callback: (paths: unknown) => void) => unknown
+    }).on
+    if (typeof listen !== 'function') return () => {}
+    const dispose = listen.call(ctx, 'loader/volatile-update', () => {
+      syncOcrCredentials(currentOcrKey(settings), message => ctx.logger?.warn?.(message))
+    })
+    return typeof dispose === 'function' ? dispose as () => void : () => {}
+  }, 'pdf2epub: OCR key sync')
   registerBundledSkill(ctx)
   for (const definition of defineServiceTools(ctx, settings)) {
     ctx.effect(
@@ -182,6 +211,17 @@ function normalizeConfig(config: unknown): ResolvedConfig {
     : CONFIG_DEFAULTS.footnotePlacement
   merged.footnoteLinks = merged.footnoteLinks !== false
   merged.textLayer = merged.textLayer !== false
+  // `.volatile()` turns the field into a live reference: the Settings form only
+  // projects volatile fields, and an edit updates this reference in place instead
+  // of remounting the plugin.
+  const rawKey: unknown = merged.ocrApiKey
+  const volatileRef = rawKey !== null && typeof rawKey === 'object'
+    && typeof (rawKey as { get?: unknown }).get === 'function'
+    ? rawKey as VolatileRef<string>
+    : undefined
+  const keyValue: unknown = volatileRef === undefined ? rawKey : volatileRef.get()
+  merged.ocrApiKey = typeof keyValue === 'string' && keyValue.trim() !== '' ? keyValue.trim() : undefined
+  merged.ocrApiKeyRef = volatileRef
   return merged as unknown as ResolvedConfig
 }
 
@@ -305,6 +345,103 @@ function pageExpressionOf(source: Record<string, unknown>, key: string, tool: st
   return value
 }
 
+/**
+ * How many pages one `pdf2epub_page` call may return.
+ *
+ * Every package is a rendered page image, and the whole batch lands in one tool
+ * result, so the cap is what keeps a single reply finite. Eight is a segment a
+ * subagent finishes in two turns; larger batches buy little and risk a truncated
+ * result.
+ */
+const MAX_PAGE_BATCH = 8
+
+/** An optional `pages: number[]` argument, validated and capped. */
+function batchPagesOf(source: Record<string, unknown>, tool: string): number[] | undefined {
+  const value = source.pages
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error(`${tool}: "pages" must be an array of integers`)
+  if (value.length === 0) throw new Error(`${tool}: "pages" must not be empty`)
+  if (value.length > MAX_PAGE_BATCH) {
+    throw new Error(`${tool}: "pages" accepts at most ${MAX_PAGE_BATCH} pages per call`)
+  }
+  for (const item of value) {
+    if (!Number.isInteger(item)) throw new Error(`${tool}: "pages" must contain integers only`)
+  }
+  return value as number[]
+}
+
+/** One page verdict, as `pdf2epub_submit` reports it. */
+interface SubmitVerdict {
+  accepted: boolean
+  cached: boolean
+  page: number
+  ok: boolean
+  degraded: boolean
+  blank: boolean
+  issues: string[]
+  chars: number
+  figures: number
+  warnings: string[]
+}
+
+/** The optional cross-review list of one submit. */
+function reviewListOf(source: Record<string, unknown>, tool: string): Array<{ blocks: unknown[]; text?: string }> {
+  const reviews = source.reviews
+  if (reviews === undefined) return []
+  if (!Array.isArray(reviews)) throw new Error(`${tool}: "reviews" must be an array`)
+  return reviews.map((review) => {
+    const record = argsOf(review, `${tool}.reviews[]`)
+    if (!Array.isArray(record.blocks)) throw new Error(`${tool}: each review needs a "blocks" array`)
+    return { blocks: record.blocks, text: stringOf(record, 'text', `${tool}.reviews[]`) }
+  })
+}
+
+/** An optional `pages: [{ page, blocks, notes? }]` argument, validated and capped. */
+function batchAnswersOf(source: Record<string, unknown>, tool: string): Array<{ page: number; blocks: unknown[]; notes?: string }> | undefined {
+  const value = source.pages
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error(`${tool}: "pages" must be an array`)
+  if (value.length === 0) throw new Error(`${tool}: "pages" must not be empty`)
+  if (value.length > MAX_PAGE_BATCH) {
+    throw new Error(`${tool}: "pages" accepts at most ${MAX_PAGE_BATCH} pages per call`)
+  }
+  return value.map((item) => {
+    const record = argsOf(item, `${tool}.pages[]`)
+    if (!Number.isInteger(record.page)) throw new Error(`${tool}: each entry of "pages" needs an integer "page"`)
+    if (!Array.isArray(record.blocks)) throw new Error(`${tool}: each entry of "pages" needs a "blocks" array`)
+    return {
+      page: record.page as number,
+      blocks: record.blocks,
+      notes: stringOf(record, 'notes', `${tool}.pages[]`),
+    }
+  })
+}
+
+/**
+ * Fold a batch verdict into the single-page shape the tool always returned.
+ *
+ * The head of the object answers "did this batch go through": `accepted` and
+ * `cached` are the AND over the pages, `chars` and `figures` the sums, `issues`
+ * and `warnings` the concatenation. `results` carries the per-page truth, and is
+ * the field a caller reads when the head says something failed.
+ */
+function mergeSubmitBatch(batch: { accepted: boolean; cached: boolean; results: SubmitVerdict[] }): Record<string, unknown> {
+  const first = batch.results[0]
+  return {
+    accepted: batch.accepted,
+    cached: batch.cached,
+    page: first?.page ?? 0,
+    ok: batch.results.every(result => result.ok),
+    degraded: batch.results.some(result => result.degraded),
+    blank: batch.results.length > 0 && batch.results.every(result => result.blank),
+    issues: batch.results.flatMap(result => result.issues),
+    chars: batch.results.reduce((sum, result) => sum + result.chars, 0),
+    figures: batch.results.reduce((sum, result) => sum + result.figures, 0),
+    warnings: batch.results.flatMap(result => result.warnings),
+    results: batch.results,
+  }
+}
+
 /** The output schema shared by the JSON-only tools. */
 function textOutput(schema: Record<string, unknown>): ServiceTool['output'] {
   return {
@@ -374,7 +511,7 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
       output: textOutput({
         type: 'object',
         additionalProperties: false,
-        required: ['runId', 'input', 'pages', 'selectedPages', 'pendingPages', 'cachedPages', 'bookDir', 'cacheDir', 'model', 'dpi', 'requestedDpi', 'system', 'furniture', 'warnings', 'createdAt'],
+        required: ['runId', 'input', 'pages', 'selectedPages', 'pendingPages', 'cachedPages', 'bookDir', 'cacheDir', 'model', 'dpi', 'requestedDpi', 'system', 'furniture', 'ocr', 'warnings', 'createdAt'],
         properties: {
           runId: { type: 'string', description: 'Opaque token every other pdf2epub_* call takes.' },
           input: { type: 'string' },
@@ -398,6 +535,15 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
             },
           },
           furniture: { type: 'array', items: { type: 'string' } },
+          ocr: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['ready', 'note'],
+            properties: {
+              ready: { type: 'boolean', description: 'True when a scanned page can be read through the configured OCR API instead of the vision model. The key itself is never returned.' },
+              note: { type: 'string', description: 'One line on how scanned pages should be handled in this run.' },
+            },
+          },
           warnings: { type: 'array', items: { type: 'string' } },
           createdAt: { type: 'string' },
         },
@@ -435,6 +581,7 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
       name: 'pdf2epub_status',
       description: [
         'Report one run\'s progress as facts: how many selected pages are cached, pending or failed, which pages failed, and the first pending pages.',
+        'Pass "segment": 8 to also get the pending pages cut into one-batch slices under "segments" - that is the argument list a workflow fan-out needs, so the whole book can be scheduled from this one call.',
         'Use it to decide how many subagents to start and over which page ranges. It calls no model and changes nothing.',
       ].join(' '),
       parameters: {
@@ -444,12 +591,13 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
         properties: {
           runId: { type: 'string', description: 'Token returned by pdf2epub_begin.' },
           limit: { type: 'integer', description: 'Cap on nextPages (1-500, default 100).' },
+          segment: { type: 'integer', description: 'When 2-8, also return "segments": the pending pages sliced that small (8 matches the batch cap).' },
         },
       },
       output: textOutput({
         type: 'object',
         additionalProperties: false,
-        required: ['runId', 'pages', 'selected', 'cached', 'pending', 'failed', 'degraded', 'blank', 'ready', 'failedPages', 'nextPages', 'pendingTotal', 'model', 'cacheKey'],
+        required: ['runId', 'pages', 'selected', 'cached', 'pending', 'failed', 'degraded', 'blank', 'ready', 'failedPages', 'nextPages', 'segments', 'pendingTotal', 'model', 'cacheKey'],
         properties: {
           runId: { type: 'string' },
           pages: { type: 'integer' },
@@ -462,6 +610,20 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
           ready: { type: 'boolean', description: 'True when every selected page is cached; pdf2epub_assemble will accept.' },
           failedPages: { type: 'array', items: FAILED_PAGE_SCHEMA },
           nextPages: { type: 'array', items: { type: 'integer' } },
+          segments: {
+            type: 'array',
+            description: 'Pending pages in one-batch slices; empty unless "segment" was passed.',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['from', 'to', 'pages'],
+              properties: {
+                from: { type: 'integer' },
+                to: { type: 'integer' },
+                pages: { type: 'array', items: { type: 'integer' } },
+              },
+            },
+          },
           pendingTotal: { type: 'integer' },
           model: { type: 'string' },
           cacheKey: { type: 'string' },
@@ -472,7 +634,13 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
         const runId = stringOf(input, 'runId', 'pdf2epub_status', true) as string
         const machine = await loadService()
         try {
-          return await machine.status(hostOf(ctx), settings, runId, integerOf(input, 'limit', 'pdf2epub_status') ?? 100)
+          return await machine.status(
+            hostOf(ctx),
+            settings,
+            runId,
+            integerOf(input, 'limit', 'pdf2epub_status') ?? 100,
+            integerOf(input, 'segment', 'pdf2epub_status') ?? 0,
+          )
         } catch (error) {
           if (exec?.signal?.aborted === true) throw abortedError(error)
           throw error
@@ -483,23 +651,34 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
     {
       name: 'pdf2epub_page',
       description: [
-        'Return one page\'s input package: a cached page comes back with cached=true and no model work; a text-layer page returns the per-page prompt only; a scanned page returns an image content block plus the prompt.',
-        'The prompt is the per-page user turn. Send it with the matching system prompt returned by pdf2epub_begin (system.image for an image page, system.text for a text page), then call pdf2epub_submit with the block list.',
+        'Return page input packages: a cached page comes back with cached=true and no model work; a text-layer page returns the per-page prompt only; a scanned page returns an image content block plus the prompt.',
+        'Ask for several pages at once with "pages": one call returns up to 8 packages, which is the cheapest way to transcribe a segment - every extra call is another turn that re-sends the whole conversation.',
+        'Pass "redo": true to drop the cached answer of the requested pages first, so an already-cached page is rendered and transcribed again (the only way to correct a page already in the book).',
+        'The prompt is the per-page user turn. Send it with the matching system prompt returned by pdf2epub_begin (system.image for an image page, system.text for a text page), then call pdf2epub_submit (or pdf2epub_submit with "pages" for the whole batch).',
       ].join(' '),
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['runId', 'page'],
+        required: ['runId'],
         properties: {
           runId: { type: 'string' },
           page: { type: 'integer', description: '1-based document page, inside this run\'s selection.' },
+          pages: {
+            type: 'array',
+            description: 'Several pages in one call (max 8), in reading order. Use instead of "page".',
+            items: { type: 'integer' },
+          },
+          redo: {
+            type: 'boolean',
+            description: 'Drop these pages from the cache first, so they are transcribed again. Ignored for pages that were never cached.',
+          },
         },
       },
       output: {
         schema: {
           type: 'object',
           additionalProperties: false,
-          required: ['runId', 'page', 'total', 'cached', 'mode'],
+          required: ['runId', 'total'],
           properties: {
             runId: { type: 'string' },
             page: { type: 'integer' },
@@ -521,27 +700,52 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
             },
             furniture: { type: 'array', items: { type: 'string' } },
             note: { type: 'string' },
+            pages: {
+              type: 'array',
+              description: 'One entry per requested page, in the order asked for, when "pages" was used.',
+              items: { type: 'object', additionalProperties: true },
+            },
           },
         },
         render: (_args: unknown, value: unknown) => {
-          const page = value as { image?: { attachment?: unknown } } & Record<string, unknown>
+          const batch = value as { pages?: unknown[] } & Record<string, unknown>
+          const list = Array.isArray(batch.pages) ? batch.pages : [batch]
           const content: unknown[] = []
-          if (page.image?.attachment !== undefined) {
-            content.push({ type: 'image', attachment: page.image.attachment })
+          for (const item of list) {
+            const page = item as { image?: { attachment?: unknown } }
+            if (page.image?.attachment !== undefined) {
+              content.push({ type: 'image', attachment: page.image.attachment })
+            }
           }
-          const rest: Record<string, unknown> = { ...page }
-          delete rest.image
-          content.push({ type: 'text', text: JSON.stringify(rest) })
+          const painted = list.map(item => {
+            const rest: Record<string, unknown> = { ...(item as Record<string, unknown>) }
+            delete rest.image
+            return rest
+          })
+          const text = Array.isArray(batch.pages)
+            ? JSON.stringify({ ...batch, pages: painted })
+            : JSON.stringify(painted[0])
+          content.push({ type: 'text', text })
           return content
         },
       },
       async execute(args, exec): Promise<unknown> {
         const input = argsOf(args, 'pdf2epub_page')
         const runId = stringOf(input, 'runId', 'pdf2epub_page', true) as string
-        const page = integerOf(input, 'page', 'pdf2epub_page', true) as number
+        const redo = booleanOf(input, 'redo', 'pdf2epub_page') === true
+        const batch = batchPagesOf(input, 'pdf2epub_page')
+        const single = integerOf(input, 'page', 'pdf2epub_page')
+        if (batch === undefined && single === undefined) {
+          throw new Error('pdf2epub_page: "page" or "pages" is required')
+        }
+        if (batch !== undefined && single !== undefined) {
+          throw new Error('pdf2epub_page: pass either "page" or "pages", not both')
+        }
         const machine = await loadService()
         try {
-          return await machine.page(hostOf(ctx), settings, runId, page)
+          return batch !== undefined
+            ? await machine.pageMany(hostOf(ctx), settings, runId, batch, { redo })
+            : await machine.page(hostOf(ctx), settings, runId, single as number, { redo })
         } catch (error) {
           if (exec?.signal?.aborted === true) throw abortedError(error)
           throw error
@@ -552,13 +756,14 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
     {
       name: 'pdf2epub_submit',
       description: [
-        'Validate and cache one page\'s block list. The sentinels decide: an accepted page is cropped, written to the page cache and enters the book; a rejected page is NOT cached and comes back with issues plus a retryNote to answer once more.',
-        'Pass reviews (each with its own blocks) to cross-review a page: the tool picks the medoid and records the agreement. Submitting an already-cached page is a no-op that returns cached=true.',
+        'Validate and cache one page\'s block list, or a whole batch with "pages": [{ page, blocks, notes? }]. The sentinels decide: an accepted page is cropped, written to the page cache and enters the book; a rejected page is NOT cached and comes back with issues plus a retryNote to answer once more. A batch keeps going after a rejected page and reports every verdict in "results".',
+        'Answer a whole pdf2epub_page batch in one submitMany call - it is one turn instead of one per page.',
+        'Pass reviews (each with its own blocks) to cross-review a page: the tool picks the medoid and records the agreement. Submitting an already-cached page is a no-op that returns cached=true; use pdf2epub_page with redo=true to transcribe it again.',
       ].join(' '),
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['runId', 'page', 'blocks'],
+        required: ['runId'],
         properties: {
           runId: { type: 'string' },
           page: { type: 'integer' },
@@ -568,6 +773,20 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
             items: { type: 'object', additionalProperties: true },
           },
           notes: { type: 'string', description: 'Optional one-line note from the model.' },
+          pages: {
+            type: 'array',
+            description: 'Several page answers in one call (max 8). Use instead of "page"/"blocks".',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['page', 'blocks'],
+              properties: {
+                page: { type: 'integer' },
+                blocks: { type: 'array', items: { type: 'object', additionalProperties: true } },
+                notes: { type: 'string' },
+              },
+            },
+          },
           reviews: {
             type: 'array',
             description: 'Independent answers for the same page; the medoid is kept.',
@@ -608,29 +827,38 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
           chars: { type: 'integer' },
           figures: { type: 'integer' },
           warnings: { type: 'array', items: { type: 'string' } },
+          results: {
+            type: 'array',
+            description: 'One verdict per page, in the order submitted, when "pages" was used.',
+            items: { type: 'object', additionalProperties: true },
+          },
         },
       }),
       async execute(args, exec): Promise<unknown> {
         const input = argsOf(args, 'pdf2epub_submit')
         const runId = stringOf(input, 'runId', 'pdf2epub_submit', true) as string
+        const reviewList = reviewListOf(input, 'pdf2epub_submit')
+        const machine = await loadService()
+        const batch = batchAnswersOf(input, 'pdf2epub_submit')
+        if (batch !== undefined) {
+          try {
+            const result = await machine.submitMany(hostOf(ctx), settings, runId, batch)
+            return mergeSubmitBatch(result)
+          } catch (error) {
+            if (exec?.signal?.aborted === true) throw abortedError(error)
+            throw error
+          }
+        }
         const page = integerOf(input, 'page', 'pdf2epub_submit', true) as number
         const blocks = input.blocks
         if (!Array.isArray(blocks)) throw new Error('pdf2epub_submit: "blocks" must be an array')
-        const reviews = input.reviews
-        if (reviews !== undefined && !Array.isArray(reviews)) throw new Error('pdf2epub_submit: "reviews" must be an array')
-        const reviewList: unknown[] = Array.isArray(reviews) ? reviews : []
-        const machine = await loadService()
         try {
           return await machine.submit(hostOf(ctx), settings, {
             runId,
             page,
             blocks,
             notes: stringOf(input, 'notes', 'pdf2epub_submit'),
-            reviews: reviewList.map((review) => {
-              const record = argsOf(review, 'pdf2epub_submit.reviews[]')
-              if (!Array.isArray(record.blocks)) throw new Error('pdf2epub_submit: each review needs a "blocks" array')
-              return { blocks: record.blocks, text: stringOf(record, 'text', 'pdf2epub_submit.reviews[]') }
-            }),
+            reviews: reviewList,
             image: imageOf(input.image),
           })
         } catch (error) {

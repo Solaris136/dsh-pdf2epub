@@ -26,3 +26,7 @@ dist-test/
 
 # Internal review / research notes (never published)
 notes/
+
+# Python bytecode from the bundled OCR helper
+__pycache__/
+*.pyc

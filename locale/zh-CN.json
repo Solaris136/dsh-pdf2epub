@@ -6,5 +6,16 @@
   "reader.loading": "正在加载书籍…",
   "reader.empty": "这本书里没有可显示的章节",
   "reader.missingPath": "转换结果里没有书籍路径，无法加载正文",
-  "error.unknown": "未知错误"
+  "error.unknown": "未知错误",
+  "settings.key": "API Key",
+  "settings.keyPlaceholder": "粘贴 PaddleOCR 的 API Key",
+  "settings.keyHint": "获取方式：用百度账号登录后，在 OCR 模型 API 申请页开通并取得访问令牌，粘贴到上面并保存。只存本机，不会发给模型；留空则扫描件仍走视觉模型。",
+  "settings.site": "OCR 模型 API 申请",
+  "settings.save": "保存",
+  "settings.saving": "保存中…",
+  "settings.saved": "已保存。",
+  "settings.rejected": "修改被拒绝。",
+  "settings.unavailable": "这个宿主没有提供插件配置。",
+  "settings.configured": "已配置",
+  "settings.unconfigured": "未配置"
 }

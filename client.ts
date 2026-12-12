@@ -1873,6 +1873,17 @@ loader.load({
       'reader.empty': '这本书里没有可显示的章节',
       'reader.missingPath': '转换结果里没有书籍路径，无法加载正文',
       'error.unknown': '未知错误',
+      'settings.key': 'API Key',
+      'settings.keyPlaceholder': '粘贴 PaddleOCR 的 API Key',
+      'settings.keyHint': '获取方式：用百度账号登录后，在 OCR 模型 API 申请页开通并取得访问令牌，粘贴到上面并保存。只存本机，不会发给模型；留空则扫描件仍走视觉模型。',
+      'settings.site': 'OCR 模型 API 申请',
+      'settings.save': '保存',
+      'settings.saving': '保存中…',
+      'settings.saved': '已保存。',
+      'settings.rejected': '修改被拒绝。',
+      'settings.unavailable': '这个宿主没有提供插件配置。',
+      'settings.configured': '已配置',
+      'settings.unconfigured': '未配置',
     })
 
     /**
@@ -1888,6 +1899,17 @@ loader.load({
       'reader.empty': 'This book has no chapters to show',
       'reader.missingPath': 'The conversion result has no book path, so the text cannot be loaded',
       'error.unknown': 'Unknown error',
+      'settings.key': 'API key',
+      'settings.keyPlaceholder': 'Paste the PaddleOCR API key',
+      'settings.keyHint': 'How to get one: sign in with a Baidu account, request OCR model API access on its application page, take the access token, then paste it above and save. Stored on this machine; never sent to a model.',
+      'settings.site': 'OCR model API access',
+      'settings.save': 'Save',
+      'settings.saving': 'Saving…',
+      'settings.saved': 'Saved.',
+      'settings.rejected': 'The change was refused.',
+      'settings.unavailable': 'This Host does not expose the plugin configuration.',
+      'settings.configured': 'Configured',
+      'settings.unconfigured': 'Not configured',
     })
 
     /** Set once so a repeated `apply` warns about the duplicate, not every mount. */
@@ -1923,8 +1945,13 @@ loader.load({
     // is exactly what `React.createElement` does at runtime but not what its
     // JSX-shaped overloads describe (`x`, `fill`, `strokeWidth` are invalid on
     // an `input`), so the factory is typed once, loosely, right here.
+    //
+    // A component is a valid first argument too (`SiteLink` below owns a hook),
+    // and its props are matched by the call site, not by this alias: the `never`
+    // parameter accepts every component without narrowing the string-tag form.
+    type ElementType = string | ((props: never) => React.ReactElement)
     type ElementFactory = (
-      type: string,
+      type: ElementType,
       props?: Record<string, unknown> | null,
       ...children: unknown[]
     ) => React.ReactElement
@@ -2579,6 +2606,302 @@ loader.load({
      *
      * @param ctx - Cordis client context carrying `slots` and `locale`.
      */
+    /* ------------------------------------------------------------------ */
+    /* OCR settings page                                                   */
+    /* ------------------------------------------------------------------ */
+
+    /*
+     * No `plugins.row.config` occupant, on purpose.
+     *
+     * The plugin manager renders a bundle's row as a button with a chevron only
+     * while a row configuration page exists for `<package>#<row id>`; the same
+     * form already sits on the bundle's own page through `plugins.bundle.config`,
+     * so a row page would repeat it one click deeper. Leaving the slot empty is
+     * what removes that click: the row keeps its title, description and switch,
+     * and clicking it no longer navigates anywhere.
+     */
+
+    /** One atomic config write, as the settings client takes it. */
+    interface ConfigOperation {
+      op: 'set' | 'unset'
+      path: string[]
+      value?: unknown
+    }
+
+    /** The `form` prop a row configuration page receives. */
+    interface ConfigFormProps {
+      state?: { status?: string; value?: unknown; revision?: number; writable?: boolean }
+      mutate?: (operations: ConfigOperation[], revision?: number) => Promise<boolean>
+    }
+
+    /** Props the slot framework hands a configuration page. */
+    interface RowConfigSlotProps {
+      view?: string
+      form?: ConfigFormProps
+      t?: Translate
+    }
+
+    /** The `configForms` client service, as the plugin-manager page uses it. */
+    interface ConfigFormsService {
+      get(id: string): {
+        getSnapshot(): NonNullable<ConfigFormProps['state']>
+        mutate(operations: ConfigOperation[], revision?: number): Promise<boolean>
+      } | undefined
+    }
+
+    /** The bundle's package name; the bundle page slot is keyed by it. */
+    const BUNDLE_ID = 'dsh-pdf2epub'
+
+    const settingsHintStyle: Record<string, string | number> = {
+      margin: 0,
+      fontSize: 12,
+      color: 'var(--dsw-alias-label-secondary, inherit)',
+    }
+
+    const settingsInputStyle: Record<string, string | number> = {
+      boxSizing: 'border-box',
+      width: '100%',
+      maxWidth: 420,
+      padding: '6px 8px',
+      font: 'inherit',
+      color: 'inherit',
+      background: 'var(--dsw-alias-bg-layer-2, transparent)',
+      border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12))',
+      borderRadius: 8,
+    }
+
+    const settingsButtonStyle: Record<string, string | number> = {
+      padding: '6px 14px',
+      font: 'inherit',
+      color: 'inherit',
+      background: 'var(--dsw-alias-bg-layer-2, transparent)',
+      border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12))',
+      borderRadius: 8,
+      cursor: 'pointer',
+    }
+
+    /**
+     * The site bar rows: the sites this page sends a reader to, so the paths the
+     * copy used to spell out as plain text are one click away.
+     *
+     * A table rather than one hard-coded anchor: another guide site is one entry,
+     * and the bar's markup and look stay the same. `text` is the host without a
+     * scheme, because the bar is narrow and the scheme adds nothing to a reader;
+     * `url` is what the link opens.
+     */
+    const SETTINGS_SITES: ReadonlyArray<Readonly<{ labelKey: string; url: string; text: string }>> = Object.freeze([
+      Object.freeze({
+        labelKey: 'settings.site',
+        url: 'https://aistudio.baidu.com/paddleocr',
+        text: 'aistudio.baidu.com/paddleocr',
+      }),
+    ])
+
+    /** The site bar's list: a `<dl>` with no outer margin, like the market's facts. */
+    const settingsFactsStyle: Record<string, string | number> = {
+      margin: 0,
+      padding: 0,
+    }
+
+    /**
+     * One site bar row: label on the left, address on the right, a hairline under
+     * it. The metrics are the plugin market's fact rows (`DiscoverSection.module.css`
+     * `.facts`), which is the treatment this bar borrows.
+     */
+    const settingsFactRowStyle: Record<string, string | number> = {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 16,
+      minHeight: 44,
+      padding: '8px 2px',
+      borderBottom: '0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12))',
+    }
+
+    const settingsFactTermStyle: Record<string, string | number> = {
+      flex: 'none',
+      margin: 0,
+      fontSize: 13,
+      // A unitless number here would be a multiplier of the font size, not 20px.
+      lineHeight: '20px',
+      color: 'var(--dsw-alias-label-secondary, inherit)',
+    }
+
+    const settingsFactValueStyle: Record<string, string | number> = {
+      minWidth: 0,
+      margin: 0,
+      fontSize: 13,
+      lineHeight: '20px',
+      textAlign: 'end',
+      overflowWrap: 'anywhere',
+    }
+
+    /**
+     * One site bar link, in the plugin market's link treatment: the theme's link
+     * colour, no underline until hover, and a new tab with no opener handle back.
+     *
+     * The hover is component state rather than a stylesheet rule because this
+     * bundle ships no CSS file — every look here is an inline style object.
+     *
+     * @param props - `href` to open, `text` to show.
+     * @returns the anchor.
+     */
+    function SiteLink(props: { href: string; text: string }): React.ReactElement {
+      const [hovered, setHovered] = React.useState(false)
+      return h('a', {
+        href: props.href,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        style: {
+          color: 'var(--dsw-alias-link, var(--dsw-alias-brand-primary, inherit))',
+          textDecoration: hovered ? 'underline' : 'none',
+          overflowWrap: 'anywhere',
+        },
+        onMouseEnter: () => setHovered(true),
+        onMouseLeave: () => setHovered(false),
+      }, props.text)
+    }
+
+    /**
+     * The bundle's configuration page: one field, the PaddleOCR API key.
+     *
+     * A save writes the plugin's own Config through the page's form; the plugin
+     * then restarts, and `apply` on the Host side turns the key into the
+     * credential file the OCR script reads. Nothing here ever reads the key back
+     * out except to show it in the password field.
+     *
+     * @param t - localised copy.
+     * @returns the slot component.
+     */
+    function createOcrSettings(t: Translate): (props: RowConfigSlotProps & { onSaved?: () => void }) => React.ReactElement {
+      return function OcrSettingsFields(props: RowConfigSlotProps & { onSaved?: () => void }): React.ReactElement {
+        const form = props?.form
+        const stored = (form?.state?.value ?? undefined) as { ocrApiKey?: unknown } | undefined
+        const current = typeof stored?.ocrApiKey === 'string' ? stored.ocrApiKey : ''
+        const [draft, setDraft] = React.useState<string | null>(null)
+        const [busy, setBusy] = React.useState(false)
+        const [note, setNote] = React.useState('')
+        const value = draft ?? current
+        if (props?.view === 'summary') {
+          return h('span', null, current === '' ? t('settings.unconfigured') : t('settings.configured'))
+        }
+        if (form === undefined || typeof form.mutate !== 'function') {
+          return h('p', { style: settingsHintStyle }, t('settings.unavailable'))
+        }
+        const mutate = form.mutate
+        const revision = form.state?.revision
+        const save = async (): Promise<void> => {
+          const trimmed = value.trim()
+          const operations: ConfigOperation[] = trimmed === ''
+            ? [{ op: 'unset', path: ['ocrApiKey'] }]
+            : [{ op: 'set', path: ['ocrApiKey'], value: trimmed }]
+          setBusy(true)
+          setNote('')
+          try {
+            const accepted = await mutate(operations, revision)
+            setNote(accepted ? t('settings.saved') : t('settings.rejected'))
+            if (accepted) {
+              setDraft(null)
+              props.onSaved?.()
+            }
+          } catch (error) {
+            setNote(messageOf(error) || t('error.unknown'))
+          } finally {
+            setBusy(false)
+          }
+        }
+        return h('section', { style: { display: 'grid', gap: 8, padding: '4px 0 12px' } },
+          h('label', { style: { fontSize: 13, fontWeight: 600 } }, t('settings.key')),
+          h('input', {
+            type: 'password',
+            value,
+            disabled: busy,
+            spellCheck: false,
+            autoComplete: 'off',
+            placeholder: t('settings.keyPlaceholder'),
+            onChange: (event: unknown) => setDraft((event as React.ChangeEvent<HTMLInputElement>).target.value),
+            style: settingsInputStyle,
+          }),
+          h('p', { style: settingsHintStyle }, t('settings.keyHint')),
+          // The site bar: the guide site the copy above names, as a clickable row.
+          // Without it every address in the hint is inert text the reader has to
+          // retype into a browser.
+          h('dl', { style: settingsFactsStyle },
+            SETTINGS_SITES.map(site => h('div', { key: site.url, style: settingsFactRowStyle },
+              h('dt', { style: settingsFactTermStyle }, t(site.labelKey)),
+              h('dd', { style: settingsFactValueStyle }, h(SiteLink, { href: site.url, text: site.text })),
+            )),
+          ),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 12 } },
+            h('button', {
+              type: 'button',
+              disabled: busy || value === current,
+              onClick: () => { void save() },
+              style: settingsButtonStyle,
+            }, busy ? t('settings.saving') : t('settings.save')),
+            note === '' ? null : h('span', { style: settingsHintStyle }, note),
+          ),
+        )
+      }
+    }
+
+    /**
+     * The configuration page, on the bundle's own page: the only surface that
+     * edits the key, because no row page is registered.
+     *
+     * `plugins.bundle.config` is handed `{ view }` only - the page owner passes a
+     * `form` to row pages alone - so this reads the form from the `configForms`
+     * service itself, keyed by the same entry id the settings service uses (the
+     * row id the bundle's patch declares).
+     *
+     * @param t - localised copy.
+     * @param Fields - the field component built for the form.
+     * @param forms - the `configForms` service, when this Host serves it.
+     * @returns the bundle page component.
+     */
+    function createOcrBundleSettings(
+      t: Translate,
+      Fields: (props: RowConfigSlotProps & { onSaved?: () => void }) => React.ReactElement,
+      forms: ConfigFormsService | undefined,
+    ): () => React.ReactElement {
+      type Live = {
+        form: NonNullable<ReturnType<ConfigFormsService['get']>>
+        state: NonNullable<ConfigFormProps['state']>
+      }
+      /**
+       * The page's form and its snapshot, or null when this Host serves no
+       * `configForms` (or the service throws for an unknown entry, which its
+       * `get` is allowed to do).
+       *
+       * @returns the live form, or null.
+       */
+      const readLive = (): Live | null => {
+        if (forms === undefined) return null
+        try {
+          const form = forms.get(BUNDLE_ID)
+          return form === undefined ? null : { form, state: form.getSnapshot() }
+        } catch {
+          return null
+        }
+      }
+      const render = h as unknown as (type: unknown, props?: unknown) => React.ReactElement
+      return function OcrBundleSettingsPage(): React.ReactElement {
+        // Read in the first render rather than in an effect: `configForms` is a
+        // synchronous client service, so waiting for a mount would only paint one
+        // frame of "unavailable" before the very same read succeeds.
+        const [live, setLive] = React.useState<Live | null>(readLive)
+        if (live === null) {
+          return h('p', { style: settingsHintStyle }, t('settings.unavailable'))
+        }
+        return render(Fields, {
+          view: 'page',
+          t,
+          form: { state: live.state, mutate: live.form.mutate.bind(live.form) },
+          onSaved: () => setLive(readLive()),
+        })
+      }
+    }
+
     function apply(ctx: ClientContext): void {
       const locale = ctx.locale
       if (locale !== undefined && locale !== null && typeof locale.register === 'function') {
@@ -2711,6 +3034,42 @@ loader.load({
           'dsh-pdf2epub: the document-preview service could not be used.',
           error,
         )
+      }
+
+      // ---- Configuration page (Settings → Plugins → this bundle).
+      //
+      // `configForms` is what lets a page outside the plugin manager reach a
+      // plugin's form; the browser half waits for it with ctx.inject, so a Host
+      // that does not serve it loses the page and nothing else changes.
+      const injectChild = (ctx as unknown as {
+        inject?: (
+          names: string[],
+          callback: (scoped: ClientContext & { configForms?: ConfigFormsService }) => unknown,
+        ) => unknown
+      }).inject
+      if (typeof injectChild === 'function') {
+        try {
+          injectChild.call(ctx, ['configForms'], (scoped) => {
+            scoped.effect(() => {
+              try {
+                return registerSlot(
+                  scoped,
+                  'plugins.bundle.config',
+                  { key: BUNDLE_ID, locale: LOCALE_NS },
+                  createOcrBundleSettings(t, createOcrSettings(t), scoped.configForms),
+                )
+              } catch (error) {
+                warnPreviewOnce(
+                  'dsh-pdf2epub: the bundle settings section could not be registered.',
+                  error,
+                )
+                return () => {}
+              }
+            }, 'pdf2epub: bundle OCR settings')
+          })
+        } catch (error) {
+          warnPreviewOnce('dsh-pdf2epub: the configForms service could not be used.', error)
+        }
       }
     }
 

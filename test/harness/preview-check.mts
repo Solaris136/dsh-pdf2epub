@@ -303,7 +303,9 @@ if (app.previewRegistrations.length === 0) {
     assert.equal(body.options.key, spec.id, 'the body key must equal the renderer id')
     assert.equal(typeof body.component, 'function')
     assert.ok(app.injections.includes('sidebar.right.tab.document'), 'the body must go through slots.inject')
-    // The panel is retired: the reader body is the ONLY slot this bundle mounts.
+    // The panel is retired: the reader body is the only slot this stub reaches.
+    // The configuration page goes through `ctx.inject(['configForms'])`, which
+    // this stub does not serve.
     assert.deepEqual(app.injections, ['sidebar.right.tab.document'])
     assert.equal(app.registrations.filter(entry => entry.options.name === 'main').length, 0)
   })
@@ -571,9 +573,10 @@ check('8. a body without any path shows the missing-path state, no request', () 
 check('9. client-check and locale-check still pass', () => {
   const clientOut = execFileSync(process.execPath, [path.join(HARNESS, 'client-check.mjs')], { encoding: 'utf8' })
   assert.equal((clientOut.match(/FAIL/g) ?? []).length, 0, `client-check reported a failure:\n${clientOut}`)
-  // The panel is retired, so the client check is a loader + reader-registration
-  // check now; `CLIENT OK` is its verdict, and the six checks are its shape.
-  assert.match(clientOut, /CLIENT OK \(6 checks\)/, `client-check changed shape:\n${clientOut}`)
+  // The panel is retired, so the client check is a loader + reader/settings
+  // registration check now, with the configuration page's site bar rendering
+  // once; `CLIENT OK` is its verdict and the count is its shape.
+  assert.match(clientOut, /CLIENT OK \(9 checks\)/, `client-check changed shape:\n${clientOut}`)
   const localeOut = execFileSync(process.execPath, [path.join(HARNESS, 'locale-check.mjs')], { encoding: 'utf8' })
   assert.equal((localeOut.match(/FAIL/g) ?? []).length, 0, `locale-check reported a failure:\n${localeOut}`)
   assert.match(localeOut, /LOCALE OK/)

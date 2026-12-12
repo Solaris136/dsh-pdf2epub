@@ -17,7 +17,7 @@ import { inputFingerprint, readPageEntry, settingsFingerprint } from '../pipelin
 import { parseRoute } from '../host/bridge.js'
 import type { ResolvedConfig } from '../types/plugin.js'
 import { apply } from '../../index.js'
-import { begin, page, status, submit, assemble } from './service.js'
+import { begin, page, pageMany, status, submit, submitMany, assemble } from './service.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 const OUT = path.join(ROOT, '.out', 'service-test')
@@ -162,6 +162,86 @@ test('submit caches an accepted page and page() replays it without an image', as
   const progress = await status(host as never, config, started.runId)
   assert.equal(progress.cached, 1)
   assert.equal(progress.pending, 2)
+})
+
+test('pageMany returns a whole segment and submitMany caches it in one call', async () => {
+  // Its own book and its own directory: the tests above deliberately leave holes
+  // in the shared fixture, and a batch that filled them would hide the defects
+  // those tests exist to pin down.
+  const batchPdf = path.join(OUT, 'batch-book.pdf')
+  await writeFile(batchPdf, buildPdf([['Alpha one'], ['Alpha two'], ['Alpha three']]))
+  const started = await begin(host as never, config, {
+    input: batchPdf,
+    model: 'test/vision',
+    outputDir: path.join(OUT, 'batch'),
+  })
+  const batch = await pageMany(host as never, config, started.runId, [1, 2, 3])
+  assert.deepEqual(batch.pages.map(entry => entry.page), [1, 2, 3])
+  assert.equal(batch.total, 3)
+  assert.deepEqual(batch.pages.map(entry => entry.cached), [false, false, false])
+
+  const submitted = await submitMany(host as never, config, started.runId,
+    batch.pages.map(entry => ({ page: entry.page, blocks: blocksFor(entry.page) })))
+  assert.equal(submitted.accepted, true)
+  assert.equal(submitted.cached, false)
+  assert.deepEqual(submitted.results.map(result => result.page), [1, 2, 3])
+  assert.ok(submitted.results.every(result => result.accepted))
+
+  const progress = await status(host as never, config, started.runId)
+  assert.equal(progress.cached, 3)
+  assert.equal(progress.ready, true)
+
+  // A second batch is a pure cache replay: no page is asked for again.
+  const replay = await pageMany(host as never, config, started.runId, [1, 2, 3])
+  assert.deepEqual(replay.pages.map(entry => entry.cached), [true, true, true])
+})
+
+test('redo drops a cached page so a corrected answer replaces the old one', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
+  await submit(host as never, config, { runId: started.runId, page: 1, blocks: blocksFor(1) })
+  const before = await page(host as never, config, started.runId, 1)
+  assert.equal(before.cached, true)
+  const beforeChars = before.record?.chars ?? 0
+
+  // The cached answer is otherwise final: a plain submit is a no-op.
+  const noop = await submit(host as never, config, { runId: started.runId, page: 1, blocks: blocksFor(1) })
+  assert.equal(noop.cached, true)
+
+  const again = await page(host as never, config, started.runId, 1, { redo: true })
+  assert.equal(again.cached, false)
+  assert.equal(again.mode, 'text')
+
+  const corrected = await submit(host as never, config, {
+    runId: started.runId,
+    page: 1,
+    blocks: [{ type: 'h1', text: 'Chapter One' }, { type: 'p', text: 'Page one text, corrected and longer than before.' }],
+  })
+  assert.equal(corrected.accepted, true)
+  assert.equal(corrected.cached, false)
+
+  const after = await page(host as never, config, started.runId, 1)
+  assert.equal(after.cached, true)
+  assert.ok((after.record?.chars ?? 0) > beforeChars)
+})
+
+test('status cuts the pending pages into batch-sized segments for a fan-out', async () => {
+  // Own book: the shared fixture has pages cached already, and a segmentation
+  // test has to start from a known set of pending pages.
+  const segmentPdf = path.join(OUT, 'segment-book.pdf')
+  await writeFile(segmentPdf, buildPdf([['One'], ['Two'], ['Three']]))
+  const started = await begin(host as never, config, {
+    input: segmentPdf,
+    model: 'test/vision',
+    outputDir: path.join(OUT, 'segment'),
+  })
+  const plain = await status(host as never, config, started.runId)
+  assert.deepEqual(plain.segments, [])
+  const sliced = await status(host as never, config, started.runId, 100, 2)
+  assert.deepEqual(sliced.segments.map(entry => entry.pages), [[1, 2], [3]])
+  assert.deepEqual(sliced.segments.map(entry => [entry.from, entry.to]), [[1, 2], [3, 3]])
+  // A segment size above the 8-page batch cap is clamped to it, never trusted.
+  const clamped = await status(host as never, config, started.runId, 100, 99)
+  assert.deepEqual(clamped.segments.map(entry => entry.pages), [[1, 2, 3]])
 })
 
 test('a rejected page is not cached, is reported failed, and comes back with a retry note', async () => {

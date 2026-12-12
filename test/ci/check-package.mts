@@ -121,6 +121,10 @@ const REQUIRED = [
   'dist/src/host/bridge.js',
   'locale/zh-CN.json',
   'locale/en-US.json',
+  'locale/zh.json',
+  'locale/en.json',
+  'docs/DETAIL.md',
+  'docs/DETAIL.zh.md',
 ]
 const missing = REQUIRED.filter(entry => !paths.includes(entry))
 ok(`all ${REQUIRED.length} runtime entries are packed`, missing.length === 0, missing.join(', '))
@@ -131,7 +135,9 @@ ok(`all ${REQUIRED.length} runtime entries are packed`, missing.length === 0, mi
 
 const FORBIDDEN: Array<[RegExp, string]> = [
   [/^notes\//, 'internal review notes'],
-  [/^docs\//, 'design and CI docs (README links to the repository instead)'],
+  // The plugin page's detail documents are a runtime resource; every other file
+  // under `docs/` is design and CI material and stays in the repository.
+  [/^docs\/(?!DETAIL(?:\.zh)?\.md$)/, 'design and CI docs (README links to the repository instead)'],
   [/^test\//, 'test suites'],
   [/^src\//, 'uncompiled TypeScript source'],
   [/^dist-test\//, 'test build output'],

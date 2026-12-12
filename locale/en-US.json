@@ -6,5 +6,16 @@
   "reader.loading": "Loading the book…",
   "reader.empty": "This book has no chapters to show",
   "reader.missingPath": "The conversion result has no book path, so the text cannot be loaded",
-  "error.unknown": "Unknown error"
+  "error.unknown": "Unknown error",
+  "settings.key": "API key",
+  "settings.keyPlaceholder": "Paste the PaddleOCR API key",
+  "settings.keyHint": "How to get one: sign in with a Baidu account, request OCR model API access on its application page, take the access token, then paste it above and save. Stored on this machine; never sent to a model.",
+  "settings.site": "OCR model API access",
+  "settings.save": "Save",
+  "settings.saving": "Saving…",
+  "settings.saved": "Saved.",
+  "settings.rejected": "The change was refused.",
+  "settings.unavailable": "This Host does not expose the plugin configuration.",
+  "settings.configured": "Configured",
+  "settings.unconfigured": "Not configured"
 }

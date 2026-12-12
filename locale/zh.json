@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PDF 转 EPUB",
+    "description": "把 PDF 拆成页、逐页转写成可重排的 EPUB 3：主会话开一次运行，子代理按批转写，随时断点续跑，产物落在 PDF 旁边的目录里。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

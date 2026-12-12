@@ -1,6 +1,6 @@
 ---
 name: pdf2epub
-description: 把 PDF 转成可重排 EPUB 3 的页服务协议：主会话用 pdf2epub_begin/status 决定批次与子代理数量，子代理调 pdf2epub_page/submit 逐页转写，最后 pdf2epub_assemble 出书。适用于整本书、扫描件、分批转写、失败页重试和接着跑转了一半的书。
+description: 把 PDF 转成可重排 EPUB 3 的页服务协议：主会话用 pdf2epub_begin/status 决定批次与子代理数量，子代理用 pdf2epub_page/submit（支持一次 8 页的批量）转写，最后 pdf2epub_assemble 出书。适用于整本书、扫描件、分批转写、失败页重试、单页重做和接着跑转了一半的书。
 ---
 
 # pdf2epub：把一本书拆成可调度的小步
@@ -28,6 +28,7 @@ pdf2epub_begin(input="/abs/book.pdf", model="provider/vision-model", pages="1-40
 
 - `pages` / `excludePages` 决定这次 run 覆盖哪些页；省略就是整本。**页缓存按书和设置共享**，所以一批的缓存会被后面的批次和最终整本 run 复用。
 - 返回 `runId`（之后每个工具都要带）、页数、已缓存/待转页数、`system.image` 与 `system.text` 两段系统提示、书眉提示。
+- **书名、作者、出版社、封面、语言、分章深度都只在 begin 生效**（`title` / `author` / `publisher` / `cover` / `language` / `splitLevel`），`assemble` 只接 `runId`。想要带元数据与封面的成品，收尾也要重新 `begin` 一次再 `assemble`——命中缓存，零模型调用。
 - 想换模型或 DPI 就开新 run；旧缓存还在，只是不命中。
 
 ## 2. status：拿事实，做调度
@@ -40,28 +41,30 @@ pdf2epub_status(runId)
 
 调度建议（可以按书的实际情况调整）：
 
-- 一轮 40 页，页段 10 页；同时 3–6 个子代理，按 provider 限流增减。
-- 先处理 `nextPages` 的前 40 页；一轮结束再 `status`，决定下一轮。
+- **每个子代理 8 页，一轮同时开 6–8 个**：8 页正好是一次 `pages:[...]` 批量，子代理两次工具调用就干完一段（见第 3 节）。
+- 一轮结束再 `status`，决定下一轮。子代理内部**不要**调 `status`，那只是白花一次往返。
 - `failed` 不为 0 时，失败页仍在 `nextPages` 之外：它们需要重新 `pdf2epub_page` 再提交，或开复核。
 - `ready:true` 之前不要 `assemble`。
 
-## 3. 子代理：每段一个短循环
+## 3. 子代理：一段两次工具调用
 
-给每个子代理的任务里必须包含：`runId`、页段、模型、两段系统提示、以及下面这套规则。可以直接用这个模板：
+`pdf2epub_page` 和 `pdf2epub_submit` 都接受批量：`page` 一次最多 8 页，`submit` 一次同样最多 8 页。**用批量，不要一页一往返**——每次工具往返都会把整段上下文重新计费一遍，20 页逐页做是把同一批页图的账单付了二十次。
 
 ```text
 把 runId=<RUN_ID> 的第 <A>-<B> 页转成结构化块。只做这几步：
 
-1. 对每一页调 pdf2epub_page(runId, page)。
-2. cached:true → 这一页已有答案，跳过，不要重复提交。
-3. mode=image → 用下面的 system.image 作为规则，看工具结果里附带的页图；
+1. 一次调用取回整段：pdf2epub_page(runId, pages=[A..B])。
+2. 返回里 cached:true 的页已有答案，跳过，不要重复提交。
+3. mode=image → 用下面的 system.image 作为规则，看工具结果里附带的页图（按 pages 的顺序）；
    mode=text  → 用下面的 system.text 作为规则，转写 prompt 里的文本行。
-4. 只输出一个 JSON 对象 {"blocks":[...],"notes":"..."}，然后调
-   pdf2epub_submit(runId, page, blocks)。blocks 的第一项必须覆盖这一页的第一段，
-   页眉/页脚/页码也要按规则标成 header/footer/page-number。
-5. accepted:false → 读 retryNote，再答一次并重新 submit（同一页最多重试一次）。
-   accepted:true 但 degraded:true → 记下来，不要自己重试。
-6. 最后返回 {"done":[页号],"failed":[页号],"degraded":[页号]}。
+4. 一次性提交整段：pdf2epub_submit(runId, pages=[
+     {page: <n>, blocks: [{type,text,continues?}...]},
+     ...
+   ])。
+   blocks 的第一项必须覆盖这一页的第一段；页眉/页脚/页码也要按规则标成 header/footer/page-number。
+5. accepted:false 的页在 results 里带着 retryNote：只重答那一页（pdf2epub_submit(runId, page, blocks)），
+   最多一次。degraded:true 只记录，不要重试。
+6. 最后返回 {"done":[...],"failed":[...],"degraded":[...]}。
 
 system.image:
 <把 begin 返回的 system.image 原样放这里>
@@ -70,9 +73,12 @@ system.text:
 <把 begin 返回的 system.text 原样放这里>
 ```
 
-注意：子代理不需要、也不应该自己装配；装配只由主会话在 `status.ready` 之后做。
+注意：
 
-## 4. 失败页与复核
+- 子代理不需要、也不应该自己装配；装配只由主会话在 `status.ready` 之后做。
+- **别把两段系统提示抄进 38 个派发提示里**：把它们连同 runId 写进一个工作文件（比如 `work/transcribe-protocol.md`），派发时只说"先读这个文件"。主会话因此不用为每个子代理重写一遍协议，子代理也只读一次。
+
+## 4. 失败页、复核与重做
 
 - `submit` 拒绝的页**不会写缓存**，所以下次 `page` 会重新给图；这不是重复收费，是真正的重试。
 - 一页连试两次仍不过，或者 `status.degraded` 里出现可疑页：开 1–2 个复核子代理，各自用同一套提示转写同一页，把它们的 `blocks` 作为 `reviews` 传给同一个 `pdf2epub_submit`：
@@ -84,6 +90,14 @@ pdf2epub_submit(runId, page, blocks=<你的答案>, reviews=[{blocks:<复核1>},
   工具会取 medoid 并记录 `agreement`；低于 0.9 会标 `degraded`，但页仍进书。
 
 - 整页始终失败（例如模型一直返回空块）：这页会留在失败状态。要么换模型/重试，要么在最终整本 run 里用 `excludePages` 明确排除它——不要假装它已经转好。
+- **已经进书的页要改字，用 `redo`，不要手改缓存文件**：
+
+```text
+pdf2epub_page(runId, page=236, redo=true)   # 丢掉缓存并重新给图
+pdf2epub_submit(runId, page=236, blocks=[...])
+```
+
+  对已缓存页直接 `submit` 是空操作（返回 `cached:true`）；`redo` 是唯一让这一页重新可写的入口。重做一页要重新看一次图，只对真读出来的错字用。
 
 ## 5. assemble：缺页就拒绝
 
@@ -94,14 +108,53 @@ pdf2epub_assemble(runId)
 - 选中页有任何一页没缓存，返回 `ok:false` + `missingPages`；补完再调。
 - 成功返回 `.epub`、`.report.json`、`.book.json` 的绝对路径，以及页数/章数/degraded/blank。
 - 报告里的 token 计数是 0：转写发生在 agent 会话里，插件看不到用量；用每页字符数和报告里的 page 记录做质量检查。
+- 装配是纯确定性的，随时可以重跑：改缓存、改元数据之后重新 `begin` + `assemble` 不花钱。
 
 ## 6. 整本书的收尾
 
-分批跑完后，再 `pdf2epub_begin(pages:"1-N", model=同一个)`，再 `assemble`。所有页命中缓存，**零模型调用**，只重裁插图和装配。
+分批跑完后，再 `pdf2epub_begin(pages:"1-N", model=同一个, title=..., author=..., cover=true)`，再 `assemble`。所有页命中缓存，**零模型调用**，只重裁插图和装配。
+
+## 7. 事后统一修正：先用脚本，再考虑模型
+
+书装出来之后，错的大部分不是句子，是译名里的一个形近字。这类书通常自带**译名对照表/索引**——那就是全书认可的写法，可以拿来当词表，纯脚本核对，一次几秒，不花 token：
+
+```text
+node skills/pdf2epub/glossary-audit.mjs <book>/pages/<cacheKey>            # 只报告
+node skills/pdf2epub/glossary-audit.mjs <book>/pages/<cacheKey> --fix --only 米儿儺,米儿咋
+node skills/pdf2epub/glossary-audit.mjs <book>/pages/<cacheKey> --fix --only 旧词=新词
+```
+
+- 脚本自动把 `toc` 占多数的书末页认成索引页（不对就用 `--index 727-746`），把索引里的名字拆成 `·` 分隔的词条，再拿正文里 `·` 连接的人名地名比对。
+- 只报「全书只出现一次、且与词条差一个字符」的，默认三个字以上；两个字的不自动改——`雅克` 与 `伯克` 也只差一个字符，但那是两个人。
+- **它只判译名，不判句子。** 候选要人（或一次文本模型）裁决；`--fix` 只改 `--only` 点名的那些。
+- 改完重新 `assemble` 就生效：不调模型、不花钱。
+
+真正要统一润色全文时，**用文本模型，不要再喂图**：一本书约 50 万字，纯文本分块校对是几十次调用、几十万 input token 量级；重看一遍图是同一个数量的两倍以上，还要再按页对回结构。先脚本筛译名，剩下的再让文本模型分块读，是这套流程里最便宜的收尾。
+
+### 扫描件没有文本层时：OCR 当输入源
+
+两步：渲染成 PNG，再把图变成「按阅读顺序排好的文字行」。之后走的就是文本层那条通道（同样的 `system.text`）：
+
+```text
+node skills/pdf2epub/render-pages.mjs --pdf book.pdf --pages 1-8 --out work/png --manifest work/pages.json
+python skills/pdf2epub/ocr-source.py --manifest work/pages.json --out work/ocr.json
+```
+
+- 只有**远端**这一条路：PaddleOCR 官方 API（免费额度）。在插件设置页填一个 OCR API Key 就行，本地不装模型、不占 CPU，返回的是行框。`pdf2epub_begin` 的 `ocr.ready` 为 true 即配好；报 401 说明 Key 不对或过期，重取一个。
+- 几何由脚本负责：页边距里的书眉页码按位置丢，两栏按「没有一行横穿页心」识别后分栏重排，行框高度量化成字号档位。
+
+> 注意：OCR 产出的行目前只能绕过 `pdf2epub_page` 直接 `submit`，页记录会写成 `vlm`、拿不到上一页结尾（跨页续接会退化）。要让 OCR 成为一等输入，得给 `page` 加外部 `lines` 入口。
+
+## 8. 省 token 的三条硬规则
+
+1. **批量取、批量交**：一个子代理 8 页 = 2 次工具调用。逐页做是 16 次，而每次都要把前面所有页图重新算一遍。
+2. **一段一个子代理，别让一个子代理跑 20 页**：子代理的上下文只会累加，页图越多，后面每一次往返越贵；到第 20 页时它每次都在为前 19 页的图付钱。宁可多派几个短命子代理。
+3. **协议放文件里**：系统提示只写一次到工作文件，派发提示保持三五行。
 
 ## 不要做的事
 
 - 不要为了分批复制、改名或切片 PDF：输入指纹含绝对路径、大小和 mtime，一变整本缓存作废。
 - 不要在没调用 `pdf2epub_page` 的页上直接 `submit`：工具会按页号校验，但答案必须来自这一页的输入。
 - 不要在 `status.ready` 为 false 时反复 `assemble`；先补 `missingPages`。
+- 不要手改 `pages/` 下的缓存 JSON：用 `redo` 重转，或者用 `assemble` 重装。手改会让 `chars` 等记账字段和正文不一致。
 - 不要把 `system.image` / `system.text` 删掉或改写后再给子代理：它们和缓存里的 `PROMPT_VERSION` 是一套。

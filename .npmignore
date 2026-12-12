@@ -1,0 +1,4 @@
+# Python bytecode: the bundled OCR helper is run as a script, and a stray
+# __pycache__ would otherwise be packed (it carries absolute build paths).
+__pycache__/
+*.pyc

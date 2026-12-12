@@ -231,6 +231,31 @@ export function smartJoin(left: string, right: string): string {
 }
 
 /**
+ * Shortest block that counts as running text on a page.
+ *
+ * One printed line of this book's body type is about forty characters; sixteen
+ * is below that and above every field line the pilot book put on a page of its
+ * own (`定价：84.00 元`, `2009年·北京`, a caption, a running head). It exists only
+ * to answer "did this page carry prose at all", never to judge one block.
+ */
+const PROSE_LINE_MIN = 16
+
+/**
+ * True when a page carried running text, as opposed to only fields.
+ *
+ * A title page, a copyright page and a plate page are made of short standalone
+ * lines. Nothing on them can be "torn by the page break", and welding their last
+ * line onto the next page produced `定价：84.00 元汉译世界学术名著丛书` and
+ * `2009年·北京图书在版编目(CIP)数据` in the pilot book.
+ *
+ * @param blocks - the blocks of one page, in order.
+ * @returns true when at least one non-furniture block is prose-length.
+ */
+export function pageCarriesRunningText(blocks: ReadonlyArray<{ type: string; text: string }>): boolean {
+  return blocks.some(block => !DROP_TYPES.has(block.type) && block.text.trim().length >= PROSE_LINE_MIN)
+}
+
+/**
  * True when `next` is the page right after `previous`.
  *
  * A page break can only tear a paragraph between two pages that touch in the
@@ -752,6 +777,15 @@ export function flattenPages(pages: readonly FlattenedPage[]): FlattenResult {
     proseIndex = blocks.length - 1
     gapTypes.length = 0
   }
+  // Pages made only of short fields - a title page, a copyright page, a page of
+  // plate captions - cannot have a paragraph torn by the page break. The
+  // `continues` flag is still obeyed there (the model looked at the page); only
+  // the heuristic is switched off, which is what stops a title page or a CIP page
+  // from being welded onto the running text that follows it.
+  const prosePages = new Set<number>()
+  for (const page of pages) {
+    if (pageCarriesRunningText(page.blocks)) prosePages.add(page.page)
+  }
   for (const page of pages) {
     // The folios of *this* page, collected once before the blocks are visited,
     // so the order the model put the page number in cannot matter.
@@ -874,8 +908,11 @@ export function flattenPages(pages: readonly FlattenedPage[]): FlattenResult {
         continue
       }
       // The explicit flag is authoritative; the heuristic only covers replies
-      // that never set it.
+      // that never set it. The heuristic additionally asks the earlier page to
+      // have carried running text at all: a title page or a CIP page ends on a
+      // field line that no page break could have torn.
       if (previous !== undefined
+        && prosePages.has(previous.page)
         && looksLikeContinuation(previous, { type: kept.type, text, page: page.page })) {
         append(previous, text, page.page)
         gapTypes.length = 0
@@ -2098,6 +2135,30 @@ const TOC_LINE_WITH_LEADER = /[ \t\u3000]*[.…∙⋯·]+[ \t\u3000.…∙⋯·]
 const TOC_LINE_WITH_SPACE = /[ \t\u3000]+(\d{1,5})[ \t\u3000]*$/
 
 /**
+ * A line that already ends with a printed page reference, so the entry it
+ * belongs to is finished.
+ *
+ * Covers the three shapes the book prints: a plain number behind a leader or a
+ * space (`… 1`), a leaf mark (`131b`, `24b*`), and a run of them separated by
+ * commas, ideographic commas or semicolons (`17ab,18a,21b`), which is how the
+ * back-of-book index points at several leaves at once.
+ *
+ * The reference must END the line: `…,17ab,18a,` stops on the comma that opens
+ * the next reference, which means the run continues and the entry is not done -
+ * that one line was a column wrap, not an entry.
+ */
+const TOC_ENTRY_TAIL = /(?:^|[\s,，、;；.．])\d{1,5}[a-z*]?$/
+
+/**
+ * A line that opens a *new* entry rather than continuing a wrap: a numbered
+ * heading (`一、`), a bracketed number (`（三）`) or an enumerated point (`12.`).
+ *
+ * The line the column cut reached mid-word, so it looks like running text and is
+ * folded back into the entry above it.
+ */
+const TOC_ENTRY_OPENER = /^(?:[（(]?[一二三四五六七八九十百千〇零]+[）)、．.]|\d{1,4}[.、．)]|[（(]\d{1,4}[）)])/
+
+/**
  * Indentation of a contents line, as a heading depth.
  *
  * The book indents each level with a full-width space (`\u3000`) on top of the
@@ -2125,12 +2186,18 @@ function tocIndentLevel(indent: string): number {
  * line behind), the leader is typography rather than text, and the trailing
  * number is the printed page the entry points at.
  *
- * @param text - `toc` block text, one entry per line.
+ * An entry may arrive folded: a two-column index wraps a long entry after the
+ * column width, and the model - which is told to keep the printed line breaks of
+ * a `toc` - hands those wraps back as `\n` inside one block. Splitting on every
+ * newline turned one index entry into two or three broken entries with the page
+ * references of the first half stripped; see {@link tocLogicalLines}.
+ *
+ * @param text - `toc` block text, one entry per line or one folded entry.
  * @returns the entries.
  */
 export function parseTocEntries(text: string): TocEntry[] {
   const entries: TocEntry[] = []
-  for (const line of String(text ?? '').split('\n')) {
+  for (const line of tocLogicalLines(String(text ?? ''))) {
     const indent = TOC_INDENT.exec(line)?.[0] ?? ''
     let rest = line.slice(indent.length)
     if (rest.trim() === '') continue
@@ -2152,6 +2219,53 @@ export function parseTocEntries(text: string): TocEntry[] {
     entries.push({ level: tocIndentLevel(indent), title, page })
   }
   return entries
+}
+
+/**
+ * Fold the physical lines of a `toc` text back into one line per entry.
+ *
+ * An entry is complete when it ends with a printed page reference - `97`, `131b`,
+ * `17ab,18a,21b`, `f.4a` - which is the shape both a printed contents list and a
+ * back-of-book index use. A line that stops without one was wrapped by the column
+ * width and is joined to the line that follows it with {@link smartJoin}, so a
+ * Latin word gets its space back and a CJK word does not gain one.
+ *
+ * A blank line always ends the entry: it is the page break of the printed list,
+ * not a wrap.
+ *
+ * @param text - raw `toc` block text.
+ * @returns one string per entry, indentation of the first physical line kept.
+ */
+export function tocLogicalLines(text: string): string[] {
+  const lines: string[] = []
+  let pending = ''
+  const flush = (): void => {
+    if (pending.trim() !== '') lines.push(pending)
+    pending = ''
+  }
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.replace(/[ \t\u3000]+$/, '')
+    if (line.trim() === '') {
+      flush()
+      continue
+    }
+    if (pending === '') {
+      pending = line
+    } else if (TOC_ENTRY_TAIL.test(pending)) {
+      flush()
+      pending = line
+    } else if (TOC_ENTRY_OPENER.test(line.trimStart())) {
+      // A wrapped line starts where the column cut it; a line that opens with a
+      // numeral or a bracketed number is the next entry, not this one's tail.
+      flush()
+      pending = line
+    } else {
+      pending = smartJoin(pending, line.trimStart())
+    }
+    if (TOC_ENTRY_TAIL.test(pending)) flush()
+  }
+  flush()
+  return lines
 }
 
 /**

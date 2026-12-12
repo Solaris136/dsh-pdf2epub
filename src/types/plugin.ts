@@ -11,6 +11,16 @@
 export type FootnotePlacement = 'chapter' | 'inline'
 
 /**
+ * A live configuration reference produced by a schemastery `.volatile()` field.
+ *
+ * Volatile values are read with `get()`; the plain property on the config object
+ * is the value captured at parse time and goes stale after an in-place edit.
+ */
+export interface VolatileRef<T> {
+  get(): T
+}
+
+/**
  * Plugin configuration after `normalizeConfig` ran: every key present and every
  * numeric key clamped into its range.
  *
@@ -38,6 +48,18 @@ export interface ResolvedConfig {
    * holds the book's own text. Off forces every page through the image path.
    */
   textLayer: boolean
+  /**
+   * AI Studio access token for the PaddleOCR official API, the plugin page's
+   * one OCR setting.
+   *
+   * Declared `.volatile()`: the Settings form only projects volatile fields, and
+   * a volatile edit updates the running reference in place instead of remounting
+   * the plugin. {@link ocrApiKeyRef} is the live handle; this field is the value
+   * captured when the plugin started.
+   */
+  ocrApiKey?: string
+  /** Live handle of {@link ocrApiKey} while it is declared volatile. */
+  ocrApiKeyRef?: VolatileRef<string>
   /** Output directory; absent means "beside the PDF". */
   outputDir?: string
 }

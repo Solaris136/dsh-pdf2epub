@@ -13,6 +13,8 @@
  *               `export const name`, `cordis.patch.yml` plugin id, lockfile
  *               version) agrees, and every `exports` / `files` entry exists.
  *   5. PLUGIN   the DSH bundle patch and web client declaration are present.
+ *   6. DETAIL   each locale declares the plugin page's detail document, the
+ *               document exists, is packed, and stays short enough to read.
  *
  * Usage: node test/ci/check-static.mjs
  * Exits non-zero with a `FAIL` line per broken invariant.
@@ -245,6 +247,55 @@ ok('dsh.bundle.patch points at an existing file',
 ok('dsh.client declares the web platform and its inject targets',
   pkg.dsh?.client?.platform === 'web' && Array.isArray(pkg.dsh?.client?.inject) && pkg.dsh.client.inject.length > 0,
   `${pkg.dsh?.client?.platform ?? '(missing)'} / ${(pkg.dsh?.client?.inject ?? []).join(', ')}`)
+
+/* -------------------------------------------------------------------------- */
+/* 7. Detail documents                                                        */
+/* -------------------------------------------------------------------------- */
+
+// A bundle's page shows the `meta.detail` document of the first locale resource
+// that declares one, and only then falls back to the README. `meta.detail` is a
+// promise, not a hint: a declared path that does not exist fails the page instead
+// of falling back, so the document has to exist and be packed.
+const detailProblems = []
+const detailPaths = []
+for (const resource of ['locale/zh.json', 'locale/en.json']) {
+  if (!fs.existsSync(path.join(ROOT, resource))) {
+    detailProblems.push(`${resource} missing`)
+    continue
+  }
+  let meta: { title?: unknown; description?: unknown; detail?: unknown } = {}
+  try {
+    meta = readJson(resource).meta ?? {}
+  } catch (error) {
+    detailProblems.push(`${resource}: ${error.message}`)
+    continue
+  }
+  if (typeof meta.title !== 'string' || meta.title.trim() === '') detailProblems.push(`${resource}: meta.title`)
+  if (typeof meta.description !== 'string' || meta.description.trim() === '') detailProblems.push(`${resource}: meta.description`)
+  const detail = typeof meta.detail === 'string' ? meta.detail : ''
+  if (detail === '') {
+    detailProblems.push(`${resource}: meta.detail`)
+    continue
+  }
+  const segments = detail.split('/')
+  if (!/\.md$/i.test(detail) || detail.includes('\\') || segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+    detailProblems.push(`${resource}: meta.detail "${detail}"`)
+    continue
+  }
+  if (!fs.existsSync(path.join(ROOT, detail))) detailProblems.push(`${resource}: ${detail} does not exist`)
+  if (!filesEntries.includes(detail)) detailProblems.push(`${resource}: ${detail} is not in package.json files`)
+  detailPaths.push(detail)
+}
+ok('page detail documents are declared, exist and are packed', detailProblems.length === 0, detailProblems.join(' | '))
+
+// Short on purpose: this is what the bundle page renders above the
+// configuration. A document that grows into a manual belongs in the README.
+const DETAIL_MAX_LINES = 80
+const longDetails = detailPaths
+  .map(detail => [detail, fs.readFileSync(path.join(ROOT, detail), 'utf8').split(/\r?\n/).length])
+  .filter(([, lineCount]) => lineCount > DETAIL_MAX_LINES)
+  .map(([detail, lineCount]) => `${detail} (${lineCount} lines)`)
+ok(`every page detail document stays under ${DETAIL_MAX_LINES} lines`, longDetails.length === 0, longDetails.join(', '))
 
 /* -------------------------------------------------------------------------- */
 /* report                                                                     */

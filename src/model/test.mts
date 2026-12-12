@@ -15,11 +15,14 @@ import {
   escapeHtml,
   flattenPages,
   looksLikeContinuation,
+  pageCarriesRunningText,
+  parseTocEntries,
   renderBlock,
   renderChapterHtml,
   renderTable,
   smartJoin,
   stripIllegalXml,
+  tocLogicalLines,
 } from './assemble.js'
 import {
   characterSimilarity,
@@ -220,13 +223,69 @@ test('looksLikeContinuation refuses two blocks on the same page', () => {
 
 test('flattenPages joins a cross-page paragraph without a continues flag', () => {
   const pages = [
-    { page: 1, blocks: [{ type: 'p', text: '他被这突如其来的' }] },
+    {
+      page: 1,
+      blocks: [
+        { type: 'p', text: '这一年的春天，他突然离开了喀布尔，向东南方走了很久。' },
+        { type: 'p', text: '他被这突如其来的' },
+      ],
+    },
     { page: 2, blocks: [{ type: 'p', text: '场面吓住了。' }] },
   ]
   const flat = flattenPages(pages)
-  assert.equal(flat.blocks.length, 1)
-  assert.equal(flat.blocks[0].text, '他被这突如其来的场面吓住了。')
+  assert.equal(flat.blocks.length, 2)
+  assert.equal(flat.blocks[1].text, '他被这突如其来的场面吓住了。')
   assert.equal(flat.joined, 1)
+})
+
+test('flattenPages never welds a field page onto the page after it (title/CIP page)', () => {
+  // The pilot book read `定价：84.00 元汉译世界学术名著丛书` and
+  // `2009年·北京图书在版编目(CIP)数据`: a copyright page is made of short
+  // standalone lines, so no page break can have torn one of them.
+  const pages = [
+    { page: 1, blocks: [{ type: 'p', text: '定价：84.00 元' }] },
+    { page: 2, blocks: [{ type: 'p', text: '汉译世界学术名著丛书' }] },
+  ]
+  const flat = flattenPages(pages)
+  assert.equal(flat.blocks.length, 2)
+  assert.equal(flat.blocks[0].text, '定价：84.00 元')
+})
+
+test('pageCarriesRunningText separates prose pages from field pages', () => {
+  assert.equal(pageCarriesRunningText([{ type: 'p', text: '定价：84.00 元' }]), false)
+  assert.equal(pageCarriesRunningText([{ type: 'header', text: '巴布尔回忆录' }]), false)
+  assert.equal(
+    pageCarriesRunningText([{ type: 'p', text: '他于回历八九九年做了费尔干纳的国君，时年十二岁。' }]),
+    true,
+  )
+})
+
+test('tocLogicalLines folds a column wrap and keeps one entry per printed line', () => {
+  const folded = tocLogicalLines('Sultan Muhammad Galpuk 速檀·穆\n罕默德·朵耳普克,105b,106a\nMuhammad-quli 穆罕默德·库利,36b')
+  assert.deepEqual(folded, [
+    'Sultan Muhammad Galpuk 速檀·穆罕默德·朵耳普克,105b,106a',
+    'Muhammad-quli 穆罕默德·库利,36b',
+  ])
+})
+
+test('parseTocEntries keeps a wrapped index entry as ONE entry with its page run', () => {
+  const entries = parseTocEntries('Muhammad Mazid Tarkhan 穆罕默德·马即德·答尔罕,17ab,18a,\n21b, 22b, 36a')
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].title, 'Muhammad Mazid Tarkhan 穆罕默德·马即德·答尔罕,17ab,18a,21b, 22b, 36a')
+})
+
+test('parseTocEntries restores the space between two latin words of a wrap', () => {
+  const entries = parseTocEntries('Muhammad Humayun\nMirza 胡马雍,101a')
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].title, 'Muhammad Humayun Mirza 胡马雍,101a')
+})
+
+test('parseTocEntries still splits a printed contents list line by line', () => {
+  const entries = parseTocEntries('费尔干纳 …… 1\n回历八九九年（1493—1494）的事件 3')
+  assert.equal(entries.length, 2)
+  assert.equal(entries[0].title, '费尔干纳')
+  assert.equal(entries[0].page, '1')
+  assert.equal(entries[1].page, '3')
 })
 
 test('flattenPages keeps a paragraph that ended with a full stop separate', () => {

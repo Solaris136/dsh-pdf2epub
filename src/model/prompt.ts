@@ -115,6 +115,18 @@ export function transcriptionPrompt(input: TranscriptionPromptInput): Transcript
 export interface PageTextLine {
   text: string
   size?: number
+  /**
+   * The line's box in page points, when the layer reports one.
+   *
+   * The prompt itself only prints `text` and `size`; these four fields exist for
+   * the rule-based path, which needs the y gap between lines to see a paragraph
+   * break and the x indent to see the start of one. Absent on builds that do not
+   * report per-line boxes, and the rule path degrades to block-level grouping.
+   */
+  x?: number
+  y?: number
+  w?: number
+  h?: number
 }
 
 /** Page context {@link textTranscriptionPrompt} reads. */

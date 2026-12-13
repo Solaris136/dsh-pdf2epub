@@ -16,13 +16,13 @@
  *   - `assemble` - require every selected page to be cached, then run the
  *                  existing deterministic assembly and write the three artifacts.
  *
- * The page cache format is shared with `runConversion` (`src/pipeline.ts`), so a
- * page transcribed by the old one-shot tool and a page transcribed by a subagent
- * are interchangeable cache hits.
+ * The page cache format lives in `src/pipeline.ts`, so a page transcribed by one
+ * agent session and a page transcribed by another are interchangeable cache
+ * hits.
  */
 
 import { createHash } from 'node:crypto'
-import { mkdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import { buildEpub } from '../epub/build.js'
@@ -42,6 +42,7 @@ import {
   transcriptionPrompt,
 } from '../model/prompt.js'
 import { emptyLedger } from '../model/usage.js'
+import { blocksFromTextLayer } from '../model/textblocks.js'
 import { assessTextLayer, openPdf, type PdfBlock, type PdfHandle } from '../pdf/index.js'
 import {
   BLANK_PAGE_INK_RATIO,
@@ -112,19 +113,36 @@ interface ResolvedModel {
   route: ModelRoute
 }
 
+/** The label a model-free run records: nothing read the pages but the OCR path. */
+export const OCR_MODEL_LABEL = 'ocr'
+
+/** The synthetic route stored for an OCR run, so the report keeps its shape. */
+const OCR_MODEL_ROUTE: ModelRoute = { provider: 'ocr', model: 'ocr' }
+
+/** True when a run was opened without a model route. */
+function isOcrModel(label: string): boolean {
+  return label === OCR_MODEL_LABEL
+}
+
+/** The route a run recorded, including the model-free {@link OCR_MODEL_LABEL}. */
+function routeOf(label: string): ModelRoute {
+  return isOcrModel(label) ? OCR_MODEL_ROUTE : parseRoute(label)
+}
+
 /**
  * Resolve the route `begin` was asked for.
  *
  * @param options - call arguments.
  * @param config - plugin settings.
- * @returns parsed route.
- * @throws when no route was configured or its shape is not `provider/model`.
+ * @returns parsed route, or the OCR sentinel when none was named.
+ * @throws when the named route is not `provider/model`.
  */
 function resolveModel(options: BeginOptions, config: ResolvedConfig): ResolvedModel {
   const label = String(options.model ?? config.primaryModel ?? '').trim()
-  if (label === '') {
-    throw new Error('pdf2epub_begin: "model" is required (provider/model); set it per call, or primaryModel in the plugin settings')
-  }
+  // No route is not an error: the page text can come from the OCR path, which
+  // needs no model at all. The run still records a label, because the cache
+  // directory and the page records have to say what produced the text.
+  if (label === '' || isOcrModel(label)) return { label: OCR_MODEL_LABEL, route: OCR_MODEL_ROUTE }
   const route = parseRoute(label)
   return { label: `${route.provider}/${route.model}`, route }
 }
@@ -407,7 +425,10 @@ export async function begin(
     // would silently receive a text placeholder instead of the page, which no
     // sentinel downstream could tell from a model that ignored the picture.
     let capabilityProblem: string | null = null
-    if (host.llm?.resolveModelInfo !== undefined) {
+    // An OCR run has no route to ask about: the pages are expected from the
+    // layout parser, and an image block would cost the very tokens this mode
+    // exists to save.
+    if (!isOcrModel(model.label) && host.llm?.resolveModelInfo !== undefined) {
       try {
         const capability = await host.llm.resolveModelInfo(model.route.provider, model.route.model, signal)
         const modalities = capability?.inputModalities
@@ -466,6 +487,11 @@ export async function begin(
     }
     const imageSystem = transcriptionPrompt({ pageNumber: 1, totalPages: pdf.pageCount }).system
     const textSystem = textTranscriptionPrompt({ pageNumber: 1, totalPages: pdf.pageCount, lines: [] }).system
+    const ocr = beginOcr(config)
+    if (isOcrModel(model.label) && !ocr.ready) {
+      warnings.push('this run names no model route and no OCR key is set: a page without a text layer has '
+        + 'no channel to be transcribed; set the OCR key on the plugin page, or pass "model"')
+    }
     return {
       runId: run.token,
       input: inputPath,
@@ -483,7 +509,7 @@ export async function begin(
       furniture,
       // A token from the plugin page or from the environment both count; the
       // engine has to be switched on either way.
-      ocr: beginOcr(config),
+      ocr,
       warnings,
       createdAt: new Date(settings.createdAt).toISOString(),
     }
@@ -602,9 +628,16 @@ export interface PageResult {
   page: number
   total: number
   cached: boolean
-  mode: 'none' | 'text' | 'image'
+  mode: 'none' | 'text' | 'image' | 'ocr' | 'auto'
   prompt?: string
   image?: { attachment: unknown; width: number; height: number; bytes: number }
+  /**
+   * A blocks file the caller can hand straight back to `submit`, for pages the
+   * plugin transcribed itself (`auto`). Never set on a page a model must read.
+   */
+  blocksPath?: string
+  /** Non-whitespace characters the rule-based transcription produced. */
+  chars?: number
   record?: { source: string; chars: number; ok: boolean; degraded: boolean; blank: boolean }
   previousTail?: { type: string; text: string } | null
   furniture?: string[]
@@ -685,6 +718,29 @@ export async function page(
     const previous = page - 1 >= 1 && settings.selection.includes(page - 1)
       ? pageTail(usableCache(settings, await readPageEntry(cache, page - 2))?.page)
       : null
+    // A model-free run transcribes a typeset page by its own typography: the
+    // size jumps, the gaps and the indents are all in the layer. The blocks are
+    // written next to the run so the caller can submit them by path, which is
+    // what keeps a 700-page book from paying for its own text twice.
+    if (textOnly && isOcrModel(settings.model)) {
+      const layout = blocksFromTextLayer(baseline.blocks)
+      const proposal = path.join(settings.runDir, 'proposal', `${String(page).padStart(5, '0')}.json`)
+      await mkdir(path.dirname(proposal), { recursive: true })
+      await writeFile(proposal, `${JSON.stringify({ page, blocks: layout.blocks }, null, 1)}\n`, 'utf8')
+      return {
+        runId,
+        page,
+        total: settings.pages,
+        cached: false,
+        mode: 'auto',
+        blocksPath: proposal,
+        chars: countableCharacters(layout.blocks),
+        previousTail: previous,
+        furniture: settings.furniture,
+        note: `rule-based transcription: no model read this page (${layout.blocks.length} block(s), `
+          + `${layout.dropped} furniture line(s) dropped); submit the file with "blocksPath"`,
+      }
+    }
     if (textOnly) {
       const prompt = textTranscriptionPrompt({
         pageNumber: page,
@@ -702,7 +758,26 @@ export async function page(
         prompt: prompt.user,
         previousTail: previous,
         furniture: settings.furniture,
-        note: 'text-layer page: no page image is attached; transcribe the lines in the prompt',
+        note: isOcrModel(settings.model)
+          ? 'text-layer page in a model-free run: the lines are in the prompt; either transcribe them '
+            + 'or send an empty answer and OCR this page instead'
+          : 'text-layer page: no page image is attached; transcribe the lines in the prompt',
+      }
+    }
+    // A model-free run has no vision channel by design. Attaching the image would
+    // cost exactly the image tokens this mode exists to avoid, so the page comes
+    // back as an instruction instead of a picture.
+    if (isOcrModel(settings.model)) {
+      return {
+        runId,
+        page,
+        total: settings.pages,
+        cached: false,
+        mode: 'ocr',
+        previousTail: previous,
+        furniture: settings.furniture,
+        note: 'this run names no model route: render the pages with render-pages.mjs, run '
+          + 'ocr-source.py --layout, then call pdf2epub_submit with "blocksPath"',
       }
     }
     const rendered = pdf.renderPage(pageIndex, { dpi: settings.dpi })
@@ -790,7 +865,10 @@ export interface ReviewInput {
 export interface SubmitOptions {
   runId: string
   page: number
-  blocks: unknown[]
+  /** The block list, when the answer is produced in this conversation. */
+  blocks?: unknown[]
+  /** A JSON file holding the block list, for answers produced off the model path. */
+  blocksPath?: string
   notes?: string
   reviews?: ReviewInput[]
   image?: { width?: number; height?: number; bytes?: number } | null
@@ -824,6 +902,44 @@ function imageSizeOf(image: SubmitOptions['image']): PageImageSize | null {
 /** The non-empty raw text a page snapshot needs to avoid a false "empty output" issue. */
 function rawOf(blocks: readonly NormalizedBlock[], notes: string): string {
   return JSON.stringify({ blocks: blocks.map(plainBlock), notes })
+}
+
+/**
+ * Read a block list from a JSON file.
+ *
+ * The OCR path writes one file per page, so the caller hands over a path instead
+ * of pasting a thousand characters of book text into the tool call. The file may
+ * hold the array itself or `{ blocks: [...] }`; a page the script could not read
+ * carries `{ error: "..." }` and is refused with that message rather than a
+ * generic parse failure.
+ *
+ * @param file - absolute path, or one relative to the process working directory.
+ * @returns the raw block list, still untrusted shape.
+ * @throws when the file is unreadable, not JSON, or carries no blocks.
+ */
+async function readBlocksFile(file: string): Promise<unknown[]> {
+  const absolute = path.resolve(file)
+  let text: string
+  try {
+    text = await readFile(absolute, 'utf8')
+  } catch (error) {
+    throw new Error(`pdf2epub_submit: cannot read blocksPath ${absolute}: ${errorText(error)}`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text) as unknown
+  } catch (error) {
+    throw new Error(`pdf2epub_submit: blocksPath ${absolute} is not JSON: ${errorText(error)}`)
+  }
+  if (Array.isArray(parsed)) return parsed
+  if (parsed !== null && typeof parsed === 'object') {
+    const record = parsed as { blocks?: unknown; error?: unknown }
+    if (Array.isArray(record.blocks)) return record.blocks
+    if (typeof record.error === 'string' && record.error !== '') {
+      throw new Error(`pdf2epub_submit: blocksPath ${absolute} records a failure: ${record.error}`)
+    }
+  }
+  throw new Error(`pdf2epub_submit: blocksPath ${absolute} holds no blocks array`)
 }
 
 /**
@@ -864,7 +980,13 @@ export async function submit(
   }
 
   const notes = typeof options.notes === 'string' ? options.notes : ''
-  const primary = (Array.isArray(options.blocks) ? options.blocks : []).map((block, index) => normalizeBlock(block, index))
+  // Off-model answers arrive as a file: a book is hundreds of kilobytes of JSON,
+  // and inlining it page by page would pay for the same text twice.
+  const fromFile = typeof options.blocksPath === 'string' && options.blocksPath.trim() !== ''
+    ? await readBlocksFile(options.blocksPath.trim())
+    : null
+  const primary = (fromFile ?? (Array.isArray(options.blocks) ? options.blocks : []))
+    .map((block, index) => normalizeBlock(block, index))
   const reviews = (Array.isArray(options.reviews) ? options.reviews : []).map(review => {
     const blocks = (Array.isArray(review.blocks) ? review.blocks : []).map((block, at) => normalizeBlock(block, at))
     return {
@@ -887,7 +1009,10 @@ export async function submit(
     const chars = countableCharacters(keptBlocks)
     const hasBookText = keptBlocks.some(block => !DROP_TYPES.has(block.type) && block.text.trim() !== '')
     const layer = settings.textLayer ? assessTextLayer(baseline.blocks, baseline.text) : null
-    const source = textOnly ? 'text-layer' : baseline.hasText ? 'vlm+text-layer' : 'vlm'
+    // `ocr` marks a page whose text came from the layout parser instead of a
+    // model reading the picture; the report keeps the two countable apart.
+    const origin = fromFile === null ? 'vlm' : 'ocr'
+    const source = textOnly ? 'text-layer' : baseline.hasText ? `${origin}+text-layer` : origin
     const layerRefusal = baseline.hasText && !textOnly ? layer?.reason ?? null : null
 
     // A blank page is not a failure: zero blocks on a page with almost no ink is
@@ -1013,7 +1138,9 @@ export async function submit(
 /** One page's answer inside a `pdf2epub_submit` batch. */
 export interface SubmitBatchEntry {
   page: number
-  blocks: unknown[]
+  blocks?: unknown[]
+  /** A JSON file holding this page's block list, instead of inline `blocks`. */
+  blocksPath?: string
   notes?: string
   reviews?: ReviewInput[]
   image?: { width?: number; height?: number; bytes?: number } | null
@@ -1053,6 +1180,7 @@ export async function submitMany(
       runId,
       page: entry.page,
       blocks: entry.blocks,
+      blocksPath: entry.blocksPath,
       notes: entry.notes,
       reviews: entry.reviews,
       image: entry.image ?? null,
@@ -1280,7 +1408,7 @@ export async function assemble(
       tokens,
       cachedPages: new Set(settings.selection),
       startedAt: settings.createdAt,
-      primaryRoute: parseRoute(settings.model),
+      primaryRoute: routeOf(settings.model),
       reviewRoutes: [],
       requestedDpi: settings.requestedDpi,
       dpi: settings.dpi,

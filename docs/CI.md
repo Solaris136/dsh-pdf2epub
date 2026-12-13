@@ -63,7 +63,7 @@ LTS 线，Windows 只跑 24 是因为 Windows 相关代码（路径折叠、平�
 
 ## 4. `test` 检查什么
 
-`npm test`（6 套：PDF 冒烟 + 逻辑 + EPUB + 加固 + 页服务 + 旧 pipeline e2e）与 `npm run test:harness`（7 套），断言数见 README 的
+`npm test`（6 套：PDF 冒烟 + 逻辑 + EPUB + 加固 + 页服务 + 块→书装配 e2e）与 `npm run test:harness`（7 套），断言数见 README 的
 「测试」一节。`test` job 里 `npm run test:harness` 会因为 `pretest:harness` 再构建一次（`npm test` 的 `pretest`
 刚构建过，这次是冗余的）——保留它是为了让这条命令在干净克隆上单独跑也成立。两套命令与本地开发完全一致，
 CI 不做任何裁剪——唯一的环境差异是浏览器层：
@@ -107,7 +107,7 @@ Settings 临时关掉规则、合入、立即恢复——不要把「删掉检�
 ```bash
 npm ci                 # 与 CI 相同的锁文件安装
 npm run check          # 静态 + 打包清单
-npm test               # PDF 冒烟 / 逻辑层 / EPUB / 加固 / e2e（pretest 先跑两次构建）
+npm test               # PDF 冒烟 / 逻辑层 / EPUB / 加固 / 页服务 / 装配 e2e（pretest 先跑两次构建）
 npm run test:harness   # 宿主 / 客户端 / 预览 / 路由 / 安全 / 模型选择 / 选择器（pretest:harness 先跑两次构建）
 npm run ci             # 以上三步串起来，就是 CI 的全部断言
 ```

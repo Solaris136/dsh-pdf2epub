@@ -109,16 +109,18 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |
-| `pdf2epub_begin` | `input`、`model`、`pages`、`excludePages`、`dpi`、`title` / `author` / `publisher` / `language`、`splitLevel`、`footnotePlacement`、`footnoteLinks`、`textLayer`、`cover`、`outputDir` | 建 run，返回 `runId`、页数、待转页数、两段系统提示、书眉提示 |
+| `pdf2epub_begin` | `input`、`model`（可省）、`pages`、`excludePages`、`dpi`、`title` / `author` / `publisher` / `language`、`splitLevel`、`footnotePlacement`、`footnoteLinks`、`textLayer`、`cover`、`outputDir` | 建 run，返回 `runId`、页数、待转页数、两段系统提示、书眉提示 |
 | `pdf2epub_status` | `runId`、`limit` | 报 cached / pending / failed / degraded / `nextPages` / `ready` |
-| `pdf2epub_page` | `runId`、`page` | 返回一页的输入：缓存记录，或文本层 prompt，或页图 + prompt |
-| `pdf2epub_submit` | `runId`、`page`、`blocks`、`notes`、`reviews`、`image` | 跑哨兵、裁图、写缓存；被拒页返回 `retryNote` |
+| `pdf2epub_page` | `runId`、`page` | 返回一页的输入：缓存记录、文本层 prompt、页图 + prompt，或纯 OCR 运行下规则转写的 blocks 文件 |
+| `pdf2epub_submit` | `runId`、`page`、`blocks` 或 `blocksPath`、`notes`、`reviews`、`image` | 跑哨兵、裁图、写缓存；被拒页返回 `retryNote` |
 | `pdf2epub_assemble` | `runId` | 缺页拒绝；全了就写 `.epub` / `.book.json` / `.report.json` |
 
 `begin` 的参数语义：
 
 - `pages` / `excludePages` 语法 `"1-5,31-35,73"`（1 起、逗号分隔、闭区间），省略即全书；也接受全角数字、`，`、`、` 和全角/长破折号。
 - `model` 覆盖配置的 `primaryModel`；主会话派子代理时要用同一个模型。
+- `model` 和 `primaryModel` 都为空时是**纯 OCR 运行**：缓存目录叫 `150-ocr`，`pdf2epub_page` 对没有文本层的页**不发图**（回 `mode: "ocr"` 加一句走脚本的提示），页记录的 `source` 记为 `ocr`，整本没有一个模型调用。
+- 纯 OCR 运行遇到文本层可信的页，由插件**按规则直接转写**：`page` 返回 `mode: "auto"` 和一个 `blocksPath`，把文件原样交给 `submit` 即可，同样没有模型调用（规则见下节「排版书」）。
 - `cover` 用第 1 页渲染封面 PNG（长边约 1400px）；`textLayer: false` 强制每页都走图片。
 - 页数硬上限 5000。
 
@@ -132,6 +134,31 @@ status()                      # 40 页 cached；failed 里的页交给下一轮
 ```
 
 最后整本收尾：`begin(pages:"1-N")` + `assemble`，全命中缓存，零模型调用。
+
+### 扫描件：版面解析直接出块
+
+扫描件没有文本层，但**不必**让视觉模型逐页分块。PaddleOCR 的版面解析模型（`PP-StructureV3`）返回的已经是块——标题、正文段、页脚注、表格、插图框——`ocr-source.py --layout` 按标签映射成插件的 block，一次跑完，没有一次模型调用：
+
+```text
+node skills/pdf2epub/render-pages.mjs --pdf book.pdf --pages 1-8 --out work/png --manifest work/pages.json
+python skills/pdf2epub/ocr-source.py --manifest work/pages.json --out work/blocks --layout
+pdf2epub_submit(runId, pages=[{page: 1, blocksPath: "work/blocks/00001.json"}, ...])
+```
+
+`blocksPath` 让插件读文件而不是收内联 JSON：页文字不进对话，八页一批也只有八个路径；文件缺失或脚本写了 `error` 的页会被拒，不会悄悄进书。页记录里的 `source` 写成 `ocr`，和模型转写的 `vlm` 分开记账。映射规则、叶码剔除与已知短板（表格合并单元格、脚注跨页续接）见 [`skills/pdf2epub/SKILL.md`](skills/pdf2epub/SKILL.md)。
+
+### 排版书：规则直接出块
+
+有可信文本层的书更省事：字号、行距、首行缩进和页边距本身就是结构。纯 OCR 运行（不传 `model`）里，`page` 把这一页交给规则转写，返回 `mode: "auto"` 和 `blocksPath`：
+
+```text
+begin(input="book.pdf")                       # 不传 model，就是纯规则运行
+page(runId, pages=[1..8])                     # 每页：mode=auto + blocksPath，零模型调用
+submit(runId, pages=[{page: 1, blocksPath: "..."}, ...])
+assemble(runId)
+```
+
+规则只认几何能证明的东西：字号跳一档是标题（按相对正文的倍率分 h1/h2/h3）、行距变大或首行缩进就另起一段、正文第一行之上的短行是书眉、最后一行之下的号码是叶码（丢弃）、下方小一号的字是页脚注、同一基线上三列以上且连续多行的短行是表格（转成管道表格）。**判不出来的一律留在原段落里**——丢字比多一段更难发现。已知短板：诗歌与多栏索引不会被识别成 verse 或分栏；少于三列的表格按普通段落处理。
 
 ## 脚注怎么放
 
@@ -248,7 +275,7 @@ npm run ci           # 完整门禁：check + test + test:harness
 
 源码全是 TypeScript：插件入口 `index.ts` / `client.ts` 与 `src/**/*.ts` 编译到 `dist/`，测试脚本是 `src/**/*.test.mts`、`test/**/*.mts`，编译到 `dist-test/`。
 
-`npm test`：`src/pdf/smoke.mts`、`src/model/test.mts`、`src/epub/test.mts`、`src/epub/hardening.test.mts`、`src/service/test.mts`（12，页服务全程：begin/status/page/submit/assemble、缓存复用、缺页拒绝、空白页、插图）、`test/e2e.mts`（旧 pipeline 的回归套件）。
+`npm test`：`src/pdf/smoke.mts`、`src/model/test.mts`、`src/epub/test.mts`、`src/epub/hardening.test.mts`、`src/service/test.mts`（12，页服务全程：begin/status/page/submit/assemble、缓存复用、缺页拒绝、空白页、插图）、`test/e2e.mts`（块→书的装配回归：假宿主给逐页块，`test/support/book-driver.mts` 直接走 `flattenPages → buildChapters → renderChapterHtml → buildEpub` 与 `buildReport`）。
 `npm run test:harness`：`host-check`（五个工具 + skill + 唯一路由）、`epub-route-check`、`client-check`、`locale-check`、`preview-check`、`route-path`、`security-check`。
 
 ## 持续集成与合并门禁

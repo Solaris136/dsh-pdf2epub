@@ -1,17 +1,22 @@
 /**
- * The conversion pipeline: render each page, transcribe it with a vision model,
- * run the page sentinels, cross-review the weak pages with additional models,
- * then assemble a reflowable EPUB 3 with a machine-readable report.
+ * The book-level plumbing the page service and its regression suites share.
  *
- * Pages are independent, so the pool is embarrassingly parallel and every page
- * that produced book text is cached on disk: an interrupted run resumes where it
- * stopped. The cache is keyed by the input file and the settings that produced
- * the page, and a page that failed, was cancelled or came back empty is never
- * written: a poisoned entry would be replayed as an answer on every later run,
- * leaving the book silently short a page. The one deliberate exception is a page
- * that is *visually blank* (`blank-page`): the empty block list really is the
- * answer there, so it is cached with `blank: true` and a rerun pays nothing for
- * it - see {@link blankPageVerdict} and {@link cacheProblem}.
+ * The *service* (`src/service/service.ts`) owns a run: it opens the PDF, decides
+ * which pages are in scope, asks the agent for each page's blocks, caches what
+ * came back and assembles the EPUB. This module holds the parts of that
+ * machinery that are about the book rather than about one page, and that more
+ * than one caller needs:
+ *
+ *   - the page cache ({@link writePageEntry} / {@link readPageEntry}) and the
+ *     rule for what may be cached at all ({@link pageCacheable});
+ *   - the page selection ({@link resolvePageSelection} / {@link parsePageList});
+ *   - the artifact layout ({@link prepareBookDirectory}) and the fingerprints
+ *     that decide which cached pages a run may reuse ({@link inputFingerprint},
+ *     {@link settingsFingerprint});
+ *   - the report builder ({@link buildReport}) the service writes beside the
+ *     book, and the small helpers it shares with the assembly driver in `test/`
+ *     ({@link figureWarning}, {@link textLinesOf}, {@link pageTail});
+ *   - `errorText` and the cover/label helpers.
  *
  * ONE BOOK, ONE DIRECTORY. Every artifact of one book lands in a directory named
  * after the input file, `<outputDir>/<pdf file name>/`: the EPUB and its two JSON
@@ -22,22 +27,18 @@
  * input fingerprint; the directory is now the file name, so that isolation moved
  * into the cached payload itself - see {@link readCache}.
  *
- * A run that produces no book text at all is a failure, but never a silent one:
- * the per-page reasons are written to `<bookDir>/<book>.report.json` before the
- * error is thrown, and the thrown message names that file. The page cache cannot
- * help there - a failed page is deliberately never cached - so the report is the
- * only record of WHY the model's answers did not become a book, and it keeps the
- * opening of each reply (`raw`) alongside the classification (`failure`), so
- * "the model returned empty blocks", "the reply was not JSON" and "the call
- * failed" stay distinguishable after the process is gone.
+ * A failed page is deliberately never cached: a poisoned entry would be replayed
+ * as an answer on every later run, leaving the book silently short a page. The
+ * one deliberate exception is a page that is *visually blank*: the empty block
+ * list really is the answer there, so it is cached with `blank: true` and a
+ * rerun pays nothing for it - see {@link pageCacheable}.
  *
- * A run may cover a page selection (`spec.pages` / `spec.excludePages`) instead
- * of the whole document, which is how a 700-page book is transcribed in batches
- * without ever touching the PDF: the selection decides which pages are rendered
- * and sent to a model, but it is deliberately NOT part of the cache key, so the
- * pages of one batch are reused by every later batch and by the final whole-book
- * run. Copying or renaming the PDF to "split" it would change the input
- * fingerprint and throw that away - see {@link inputFingerprint}.
+ * A run may cover a page selection instead of the whole document, which is how a
+ * 700-page book is transcribed in batches without ever touching the PDF: the
+ * selection decides which pages are in scope, but it is deliberately NOT part of
+ * the cache key, so the pages of one batch are reused by every later batch and by
+ * the final whole-book run. Copying or renaming the PDF to "split" it would
+ * change the input fingerprint and throw that away - see {@link inputFingerprint}.
  */
 
 /* -------------------------------------------------------------------------- */
@@ -49,9 +50,9 @@
  *
  * WHY THIS EXISTS: Node's ESM cache is process-wide and keyed by URL, and a
  * plugin reload (`plugin_manager set_plugin` false then true) re-evaluates only
- * the entry modules - `index.js` and `src/host/server.js`. That file busts its
- * own import of THIS one by appending the module's mtime to the specifier (see
- * `loadPipeline`), so an edited pipeline is re-evaluated; the static imports
+ * the entry module. `index.ts` busts its own import of the service by appending
+ * the module's mtime to the specifier (`loadService`), so an edited service is
+ * re-evaluated; the static imports
  * written here are resolved by URL like any other module, and without a query
  * they keep the identity they were given on the FIRST load. A re-evaluated
  * pipeline would therefore still hold the submodules from that first load:
@@ -62,9 +63,7 @@
  *
  * WHEN TO BUMP: whenever a file under `src/model/`, `src/epub/`, `src/pdf/` or
  * `src/host/` changes - this file excepted. A forgotten bump is invisible: a
- * long-lived process keeps the previous copy of the edited module. The legacy
- * `runConversion()` engine is loaded directly by the regression suite
- * (`test/e2e.mts`), so there is no host loader stamp to keep in step any more.
+ * long-lived process keeps the previous copy of the edited module.
  *
  * The value is applied to the dynamic imports below at run time, so it is named
  * once instead of being repeated as a literal in every specifier. Bump this
@@ -93,8 +92,8 @@ import type { PageCandidate, PageSnapshot } from './model/gate.js'
 import type { PageTextLine, PromptPreviousTail, TranscriptionPrompt } from './model/prompt.js'
 import type { Ledger } from './model/usage.js'
 import type { PdfBlock, PdfHandle, RenderedPage } from './pdf/index.js'
-import type { HostPorts, ModelRoute } from './types/host.js'
-import type { ConversionProgressEvent, ConversionSpec, FootnotePlacement, PipelineResult } from './types/plugin.js'
+import type { ModelRoute } from './types/host.js'
+import type { ConversionSpec, FootnotePlacement } from './types/plugin.js'
 
 /* -------------------------------------------------------------------------- */
 /* Versioned local imports                                                    */
@@ -121,7 +120,6 @@ const { transcriptionPrompt, textTranscriptionPrompt, retryNote } = await loadVe
 const { checkPage, needsCrossReview, resolvePageRecord } = await loadVersioned<typeof import('./model/gate.js')>('./model/gate.js')
 const { buildChapters, flattenPages, renderChapterHtml, stripIllegalXml } = await loadVersioned<typeof import('./model/assemble.js')>('./model/assemble.js')
 const { addUsage, emptyLedger, estimateTokens, mergeLedger, normalizeUsage } = await loadVersioned<typeof import('./model/usage.js')>('./model/usage.js')
-const { REASONING_HEADROOM, callModel, imageBlock, parseRoute, resolveRoute } = await loadVersioned<typeof import('./host/bridge.js')>('./host/bridge.js')
 
 /* -------------------------------------------------------------------------- */
 /* Constants                                                                  */
@@ -152,16 +150,6 @@ export const PROMPT_VERSION = 4
 
 /** Hard ceiling on pages, so a mis-specified input cannot run forever. */
 export const MAX_PAGES = 5000
-
-/**
- * Pages transcribed one after another at the start of a run, in document order.
- *
- * Their page furniture seeds the hint list the rest of the book is transcribed
- * against, and each one can be handed the real tail of the page before it. A
- * page selection keeps the same behaviour: the first pages *of the selection*
- * run serially, because inside the pool "the previous page" is not well defined.
- */
-const SEED_PAGES = 3
 
 /**
  * Long edge of the cover image, in pixels.
@@ -217,8 +205,8 @@ const NO_BOOK_TEXT_WARNING =
  * failure rather than a correct answer.
  *
  * A truly blank page (a verso left empty by the printer, a divider) is what the
- * model says it is, and the measured ink of one is 0.000 - see
- * {@link blankPageVerdict}. The threshold is deliberately far above zero and just
+ * model says it is, and the measured ink of one is 0.000. The threshold is
+ * deliberately far above zero and just
  * as deliberately tiny: 0.5% of a 36-dpi A4 page is ~630 pixels, which is more
  * than a stray speck of dust and less than one line of body text (a page with two
  * lines of 24pt text measures ~1.9%). A page whose ink stays below it is blank;
@@ -226,16 +214,6 @@ const NO_BOOK_TEXT_WARNING =
  * behaviour it always had.
  */
 export const BLANK_PAGE_INK_RATIO = 0.005
-
-/**
- * `page.failure` of a page that is provably blank.
- *
- * It is a failure *class* (so the record shape and the report entry match every
- * other classification) but not a failed page: `ok` stays true, the page is not
- * counted in `stats.pagesFailed` / `stats.pagesDegraded`, it is counted in
- * `stats.pagesBlank` instead, and its cache entry says `blank: true`.
- */
-const BLANK_PAGE_FAILURE = 'blank-page'
 
 /* -------------------------------------------------------------------------- */
 /* The shapes this module passes around                                       */
@@ -288,8 +266,8 @@ export interface StoredBlock extends PageBlock {
  *
  * `blank` is optional because an entry written before the blank-page rule (or by
  * hand, as the legacy-layout fixture does) carries no such key; everything the
- * pipeline itself writes sets it. The other fields are always written by
- * {@link transcribePage}, and replayed as they are on a cache hit.
+ * pipeline itself writes sets it. The other fields are always written by the
+ * page service, and replayed as they are on a cache hit.
  */
 export interface PageRecord {
   /** 1-based document page number. */
@@ -351,22 +329,7 @@ export interface PageSelectionInfo {
   resolved: number[]
 }
 
-/** The pages one run converts: 0-based indices, the same pages 1-based, and the report's description of the selection. */
-export interface PageSelection {
-  /** 0-based indices into the document. */
-  indices: number[]
-  /** The same pages, 1-based. */
-  pages: number[]
-  /** What the report echoes, or null for a whole-book run. */
-  info: PageSelectionInfo | null
-}
 
-/** Crop seam: one normalised figure box off a page image. */
-export type CropRegion = (
-  pageIndex: number,
-  bbox: readonly number[] | null | undefined,
-  options?: { dpi?: number },
-) => Promise<{ png: Uint8Array }>
 
 /**
  * Cover render seam: page 1 at one DPI.
@@ -399,16 +362,6 @@ export interface CoverImage {
   height: number
 }
 
-/**
- * The run's token accumulator: `Ledger` plus the "this spend had to be
- * estimated" flag, which only this module sets (see {@link transcribeOnce}).
- * `model/usage.js` owns the ledger itself and knows nothing about the flag, and
- * the flag is optional on purpose: a page ledger that never estimated anything
- * carries no such key, so a cache entry written by a normal run has none either.
- */
-export interface RunLedger extends Ledger {
-  estimated?: boolean
-}
 
 /** What one conversion spent, with the cache-reused spend kept apart. */
 export interface RunTokens extends Ledger {
@@ -418,95 +371,9 @@ export interface RunTokens extends Ledger {
   reused: Ledger
 }
 
-/**
- * Progress event as this module builds it, before the `at` stamp is added.
- *
- * `ConversionProgressEvent` declares the fields the job layer folds into its own
- * record; the pipeline also sends `input` on `start`, `total` on `page` and
- * `pagesFailed` on `done` - the shapes the JS emitted, kept for a sink that reads
- * them. `position` is widened to accept the JS's `null` fallback for a page that
- * is not in the selection, which is what the `?? null` at the two call sites
- * produces.
- */
-export type PipelineProgressEvent = Omit<ConversionProgressEvent, 'at' | 'position'> & {
-  input?: string
-  total?: number
-  pagesFailed?: number
-  position?: number | null
-}
 
-/**
- * Run one conversion.
- *
- * `spec.outputDir` defaults to `config.outputDir`, and then to the PDF's own
- * directory, so by default the book is written beside the file it came from.
- * Every artifact of a run lands in `<outputDir>/<input file name>/`.
- */
-export interface RunConversionOptions {
-  /** Host context (llm, attachments). */
-  host: HostPorts
-  /**
-   * User request; `spec.sessionId`, when supplied, is the session routing id
-   * every model call carries (see {@link resolveSessionId}).
-   */
-  spec: ConversionSpec
-  /** Legacy pipeline settings; the page service has its own trimmed config. */
-  config: PipelineConfig
-  /** Progress sink. */
-  onProgress?: (event: ConversionProgressEvent) => void
-  /** Cancellation. */
-  signal?: AbortSignal
-  /**
-   * Crop seam. Defaults to the PDF handle's `cropRegion`; a test swaps it out to
-   * prove that a crop failure warns and falls back to a caption-only figure
-   * instead of failing the page (which would lose a page of text over a picture).
-   */
-  cropRegion?: CropRegion
-  /**
-   * Cover render seam. Defaults to the PDF handle's `renderPage(0, { dpi })`; a
-   * test swaps it out to prove that a cover that cannot be rendered becomes a
-   * warning instead of failing a book that is otherwise complete.
-   */
-  renderCover?: RenderCover
-  /**
-   * Ink seam. Defaults to the PDF handle's own `pageInkRatio(pageIndex)` (a
-   * coarse 36-dpi render, see `src/pdf/index.js`); a test swaps it out to decide
-   * the blank-page verdict for a page it cannot render as blank. It is consulted
-   * only when a page answered with no blocks at all, so it costs nothing on a
-   * normal page.
-   */
-  pageInkRatio?: PageInkRatio
-}
 
-/** Settings `runConversion` reads; the old tool's fields stay supported here. */
-export interface PipelineConfig {
-  primaryModel?: string
-  reviewModels?: readonly string[]
-  dpi?: number
-  maxTokens?: number
-  concurrency?: number
-  splitLevel?: number
-  language?: string
-  footnotePlacement?: FootnotePlacement
-  footnoteLinks?: boolean
-  textLayer?: boolean
-  outputDir?: string
-}
 
-/**
- * What one conversion resolves to.
- *
- * A superset of `PipelineResult`: the shared contract declares the three artifact
- * paths and the report, and this module additionally returns the run's own token
- * ledger and the failed-page count beside them, because a caller that logs only
- * the returned paths would otherwise call a book with an empty page "completed".
- */
-export interface ConversionResult extends PipelineResult {
-  /** This run's own spend, with the cache-reused spend under `reused`. */
-  tokens: RunTokens
-  /** Same number as `report.stats.pagesFailed`. */
-  pagesFailed: number
-}
 
 /** The per-page token accounting the report shows. */
 export interface ReportPageTokens {
@@ -610,581 +477,10 @@ export interface Report {
 /* -------------------------------------------------------------------------- */
 /* Run one conversion                                                         */
 /* -------------------------------------------------------------------------- */
-
-/**
- * Run one conversion.
- *
- * @param options - run inputs; see {@link RunConversionOptions}.
- * @returns the three artifact paths, the report object, this run's own spend
- *   (`tokens`, with the cache-reused spend under `reused`) and `pagesFailed`, the
- *   number of pages that produced no book text. All three paths point inside
- *   `report.book.directory`.
- * @throws {Error} when the run cannot produce a book. A document whose every
- *   page came back without text gets its diagnostic `<bookDir>/<book>.report.json`
- *   written first, and the message ends with `; diagnostics written to <absolute path>`.
- */
-export async function runConversion(options: RunConversionOptions): Promise<ConversionResult> {
-  const { host, spec, config, onProgress, signal } = options
-  // `ConversionProgressEvent` is the shared contract, and this module sends the
-  // JS's exact event shapes: the extras the contract does not declare (`input`,
-  // `total`, `pagesFailed`, a `null` position) ride along, and a sink that only
-  // knows the contract reads the subset it declares.
-  const emit = (event: PipelineProgressEvent): void => {
-    onProgress?.({ at: Date.now(), ...event } as ConversionProgressEvent)
-  }
-  const startedAt = Date.now()
-
-  const inputPath = path.resolve(spec.input)
-  const info: Stats | null = await stat(inputPath).catch(() => null)
-  if (info === null || !info.isFile()) throw new Error(`PDF not found: ${inputPath}`)
-
-  const outputDir = path.resolve(spec.outputDir ?? config.outputDir ?? path.dirname(inputPath))
-  await mkdir(outputDir, { recursive: true })
-
-  const configuredModel = spec.model ?? config.primaryModel
-  if (typeof configuredModel !== 'string' || configuredModel.trim() === '') {
-    throw new Error('primaryModel is not configured; set it to provider/model')
-  }
-  const primaryRoute = parseRoute(configuredModel)
-  const reviewRoutes = (spec.reviewModels ?? config.reviewModels ?? []).map(parseRoute)
-  const allRoutes = [primaryRoute, ...reviewRoutes]
-
-  // One capability + reasoning probe per route, before any page is rendered: the
-  // image verdict can still fail the run fast, and the reasoning level has to be
-  // available for every call afterwards. The lowest advertised level is chosen on
-  // purpose - this route family cannot disable thinking (`thinkingLevelMap.off`
-  // is `null` in the pi-ai catalog, so `off` is not in the list), which makes the
-  // cheapest level the only deterministic setting; naming no level at all leaves
-  // the provider default in charge of a budget the answer also needs. The value is
-  // never hard-coded, and a route without reasoning simply gets none.
-  const reasoningEfforts = new Map<string, string>()
-  for (const route of allRoutes) {
-    const resolved = await resolveRoute(host, route, signal)
-    if (resolved.problem !== null && route === primaryRoute) throw new Error(resolved.problem)
-    if (resolved.reasoningEffort !== undefined) {
-      reasoningEfforts.set(`${route.provider}/${route.model}`, resolved.reasoningEffort)
-    }
-  }
-
-  // `dpi` above the effective ceiling cannot change what the model sees (the
-  // provider projection downsamples the page), so render at the ceiling and
-  // report both numbers instead of pretending the knob keeps scaling. It is
-  // resolved before the cache directory is built because it is part of the key.
-  const requestedDpi = clamp(spec.dpi ?? config.dpi ?? 150, 72, 300)
-  const dpi = Math.min(requestedDpi, MAX_EFFECTIVE_DPI)
-
-  // The two fingerprints still describe the cache key, but neither names a
-  // directory any more: a hit has to mean "the same file, read with the same
-  // recipe", and that is now checked against the cached payload as it is read
-  // (see `readCache()`), because the directory is named after the input file.
-  // (The prompt version is the third part of that key; it is checked the same
-  // way - see `settingsFingerprint()`.)
-  const inputKey = inputFingerprint(inputPath, info)
-  const settingsKey = settingsFingerprint(dpi, primaryRoute)
-  // `bookId` stays a pure path hash on purpose: it seeds the EPUB identifier,
-  // which should not move when the same book is re-edited at the same path, and
-  // it doubles as the fallback session routing id resolved just below.
-  const bookId = createHash('sha256').update(inputPath).digest('hex').slice(0, 12)
-  // Resolved once, before any page starts: the provider header this feeds is
-  // required on every call, and every page of this book has to carry the same
-  // value or the provider routes each call separately and its prefix cache never
-  // hits. See `resolveSessionId()` for the two sources.
-  const sessionId = resolveSessionId(spec.sessionId, bookId)
-
-  // Opened before a single output path is built: the book's directory is named
-  // after the input file's own name, and this is where the handle is acquired.
-  // The `finally` below owns it from here on, so a failure while the directories
-  // are created cannot leak it.
-  const pdf = await openPdf(inputPath)
-  try {
-    if (pdf.pageCount > MAX_PAGES) throw new Error(`document has ${pdf.pageCount} pages, above the ${MAX_PAGES} page ceiling`)
-    const documentInfo = pdf.info()
-    // Metadata reaches the OPF `dc:title` / `dc:creator` / `dc:publisher` without
-    // passing any page sentinel, so illegal XML code points are stripped here.
-    // The caller's own value wins over the PDF's, and the PDF's over the file
-    // name: a scanned book usually carries no `/Title` at all, and its file name
-    // (`babur-body`, a download artefact) is the least trustworthy of the three.
-    const baseName = path.basename(inputPath, path.extname(inputPath))
-    const title = firstMetadataText(spec.title, documentInfo.title, baseName) || baseName
-    const author = firstMetadataText(spec.author, documentInfo.author) || undefined
-    // `pdf.info()` exposes no publisher field (mupdf reports title and author
-    // only), so this resolves to the caller's value or to nothing; the read is
-    // kept so a reader that starts reporting one is picked up without a change.
-    // The cast is only for that read: `PdfMetadata` declares no such key.
-    const documentRecord = documentInfo as unknown as Record<string, unknown>
-    const publisher = firstMetadataText(spec.publisher, documentRecord.publisher) || undefined
-    // A caller may set `language` beside the other metadata overrides; the
-    // caller's own value wins, then the plugin configuration, then the default.
-    const language = spec.language ?? config.language ?? 'zh-CN'
-    // `dcterms:modified` must be a real date, not the 1970 placeholder: a reader
-    // and a library both show it. It is derived from the input file rather than
-    // from the wall clock so that rebuilding a book from the page cache produces
-    // the same archive twice (`.out` artifacts and the reproducibility contract
-    // both depend on that); a caller may pass its own value.
-    const modified = resolveModified(spec.modified, info)
-    const maxTokens = clamp(spec.maxTokens ?? config.maxTokens ?? 4000, 512, 16000)
-    const concurrency = clamp(spec.concurrency ?? config.concurrency ?? 4, 1, 16)
-    const splitLevel = clamp(spec.splitLevel ?? config.splitLevel ?? 2, 1, 6)
-    // Where a page-bottom footnote lands. `chapter` is the default: a note is
-    // printed under the last line of a printed page, so reflowing the page with
-    // the note still in place leaves it in the middle of a sentence the next page
-    // continues. `inline` stays available for a reader whose popup wants the note
-    // in the flow. Only `inline` is special-cased, so a value the plugin
-    // configuration did not clamp (a stale profile, say) still produces a book.
-    const footnotePlacement = spec.footnotePlacement ?? config.footnotePlacement
-    const footnoteLinks = spec.footnoteLinks ?? config.footnoteLinks
-    const force = spec.force === true
-    // Whether a page carrying its own text may be read from that text instead of
-    // a rendered image. Absent everywhere means yes: the check that makes it safe
-    // lives in `assessTextLayer()`, and a caller who has a book with an OCR layer
-    // it does not trust can turn the whole path off with `textLayer: false`.
-    const textLayer = (spec.textLayer ?? config.textLayer) !== false
-    // Which pages this run converts, resolved before a single page is rendered or
-    // sent: bad syntax is a caller error, and it must not cost a model call. The
-    // selection is NOT part of the cache key (see `settingsFingerprint`), so a
-    // batch reuses the pages an earlier batch transcribed.
-    const selection = resolvePageSelection(spec, pdf.pageCount)
-
-    // ONE BOOK, ONE DIRECTORY. The directory is named after the INPUT FILE, not
-    // after the title: a file name is predictable and stable (it does not move
-    // when `title` comes from the caller on one run and from the PDF's metadata on
-    // the next), and a user who sees the folder already knows which PDF produced
-    // it. Everything the run produces lands inside it - the EPUB and its two JSON
-    // sidecars next to the `pages/` cache and the `images/` directory - so one
-    // book's artifacts can be found, moved or deleted together. The previous
-    // layout buried the page cache in a dot-prefixed `<outputDir>/.pdf2epub-
-    // <inputKey>/` nobody would think to open, and kept every book's pictures in
-    // one `images/` shared by the whole output directory.
-    const outputName = bookDirectoryName(baseName)
-    const bookDir = path.join(outputDir, outputName)
-    // `outputDir` defaults to the PDF's own directory (see above), so the folder
-    // normally sits next to the book it was produced from. The report records
-    // whether that is the case, so a caller can tell the two apart.
-    const alongsideInput = isSamePath(outputDir, path.dirname(inputPath))
-    // A file that carries no extension is its own stem, so the folder would be the
-    // input file itself and `mkdir` would clobber (or fail on) the PDF. That is a
-    // caller-visible mistake, so it is named as one instead of surfacing an EEXIST.
-    if (isSamePath(bookDir, inputPath)) {
-      throw new Error(`pdf2epub: the artifact directory would be the input file itself (${bookDir}); `
-        + 'rename the PDF, or pass an "outputDir" to put this book\'s files somewhere else')
-    }
-    const epubPath = path.join(bookDir, `${outputName}.epub`)
-    const reportPath = path.join(bookDir, `${outputName}.report.json`)
-    const bookJsonPath = path.join(bookDir, `${outputName}.book.json`)
-    // Only the book's own folder is new: the page cache keeps its settings segment
-    // (`pages/<dpi>-<model>/`), so a DPI or model change still lands in its own
-    // namespace and cannot reuse a page transcribed another way.
-    const pageDir = path.join(bookDir, 'pages', settingsKey)
-    const imagesDir = path.join(bookDir, 'images')
-    // An existing `bookDir` is a resumed run and is reused untouched; a fresh one
-    // gets the page cache of the previous layout moved in, best effort, and the
-    // report records what happened either way (see `prepareBookDirectory`).
-    const layoutWarning = await prepareBookDirectory({
-      bookDir,
-      pageDir,
-      imagesDir,
-      legacyPagesDir: path.join(outputDir, `.pdf2epub-${inputKey}`, 'pages'),
-    })
-    // Warnings about where this run's files live. They are not page failures, so
-    // they ride in `report.warnings` without touching any page record.
-    const pathWarnings: string[] = layoutWarning === null ? [] : [layoutWarning]
-
-    const cache: PageCache = {
-      dir: pageDir,
-      inputKey,
-      dpi,
-      model: `${primaryRoute.provider}/${primaryRoute.model}`,
-    }
-    // The crop seam: the real renderer unless a caller injects one (see the
-    // `cropRegion` option above). Kept as one function so a page transcribed now
-    // and a page restored from cache crop through exactly the same path.
-    const cropFigure: CropRegion = typeof options.cropRegion === 'function'
-      ? options.cropRegion
-      // `PdfHandle.cropRegion` validates the box itself (and rejects when it is
-      // not four numbers in 0..1); the seam only forwards whatever the page
-      // record carries, exactly as the JS did.
-      : (pageIndex, bbox, cropOptions) => pdf.cropRegion(pageIndex, bbox as readonly number[], cropOptions)
-    // The cover seam, same idea: page 1 rendered by the real renderer unless a
-    // caller replaced it (see the `renderCover` option above).
-    const renderCover: RenderCover = typeof options.renderCover === 'function'
-      ? options.renderCover
-      : coverDpi => pdf.renderPage(0, { dpi: coverDpi })
-    // The ink seam: the page's own coarse render unless a caller replaced it (see
-    // the `pageInkRatio` option above). It answers one question - how much of the
-    // page is printed on - and is consulted only for a page whose reply carried no
-    // blocks at all (see `blankPageVerdict`).
-    const measureInk: PageInkRatio = typeof options.pageInkRatio === 'function'
-      ? options.pageInkRatio
-      : pageIndex => pdf.pageInkRatio(pageIndex)
-    // Assets embedded into the EPUB: one `{ href, mediaType, data }` per extracted
-    // figure, across every page. Duplicates cannot happen - the href carries the
-    // page number - so this is a plain append list.
-    const figureAssets: FigureAsset[] = []
-    // Human-readable reasons a figure fell back to caption-only. They are not page
-    // failures: the text of the page is still good, so the page stays `ok` and only
-    // the run-level `warnings` records that the book is missing a picture.
-    const figureWarnings: string[] = []
-    /**
-     * `assessTextLayer` reason -> how many pages it kept on the image path.
-     *
-     * A page cache hit carries no such record (the entry was written by a run that
-     * already decided), so these counts describe the pages this run transcribed,
-     * which is exactly the population the user can still act on.
-     */
-    const layerRefusals = new Map<string, number>()
-    // Two ledgers, on purpose. `ledger` holds only what *this* run spent; `reused`
-    // holds the historical spend of the pages a cache hit saved us from paying
-    // again. Keeping them apart is the difference between billing a rerun
-    // correctly and replaying the first run's bill.
-    const ledger: RunLedger = emptyLedger()
-    const reused: Ledger = emptyLedger()
-    // 1-based numbers of the pages served from the disk cache in this run, so the
-    // report can flag them per page.
-    const cachedPages = new Set<number>()
-
-    emit({
-      phase: 'start',
-      input: inputPath,
-      pages: pdf.pageCount,
-      selectedPages: selection.pages.length,
-      outputDir,
-      bookDir,
-    })
-
-    const furniture = new Set<string>()
-    const pages: Array<PageRecord | undefined> = new Array<PageRecord | undefined>(pdf.pageCount)
-    // 1-based position of each selected page inside this run, so a progress event
-    // can say "12 of 51" while `page` stays the document page number it names.
-    const positions = new Map<number, number>(selection.indices.map((index, at): [number, number] => [index, at + 1]))
-    const selectedTotal = selection.indices.length
-    /** The page records this run actually produced, in page order (holes are skipped). */
-    const transcribedPages = (): PageRecord[] => pages.filter((page): page is PageRecord => page !== undefined)
-    /**
-     * `signal?.aborted === true`, read at call time.
-     *
-     * A helper rather than an inline test because an `AbortSignal`'s flag really
-     * does flip while a page is being transcribed - the read before a cache write
-     * is a SECOND read, not a repeat of the first - and TypeScript's narrowing
-     * would otherwise pin it to the value the first read saw.
-     */
-    const cancelled = (): boolean => signal?.aborted === true
-
-    const transcribe = async (pageIndex: number, previousTail: PromptPreviousTail | null = null): Promise<void> => {
-      if (cancelled()) throw new Error('cancelled')
-      const cached = force ? null : await readCache(cache, pageIndex)
-      // `textLayer: false` is the escape hatch for a book whose text layer reads
-      // plausibly but wrongly, so a page cached from that layer must NOT satisfy
-      // it: replaying the entry would hand back exactly the text the caller just
-      // asked to stop using, and the switch would look like it did nothing. A page
-      // cached from the image is still a hit either way - it already cost what it
-      // cost, and re-reading it would only pay again for the same bytes.
-      const replayed = cached !== null && !(textLayer === false && cached.page.source === 'text-layer')
-      if (cached !== null && replayed) {
-        pages[pageIndex] = cached.page
-        // A cache hit skips the model, not the pictures: the EPUB needs the PNG
-        // bytes again, and the cache stores the box, not the bitmap. The box is
-        // re-cropped deterministically from the same page - not read back from
-        // the book's `images/` directory, which a user may have pruned, and which
-        // another book sharing this file name may have overwritten.
-        const restored = await restoreCachedFigures({
-          page: cached.page, pageIndex, cropRegion: cropFigure,
-        })
-        figureAssets.push(...restored.assets)
-        figureWarnings.push(...restored.warnings)
-        // Not `mergeLedger(ledger, cached.ledger)`: the entry's ledger describes
-        // an earlier run. Folding it into the run's own ledger would make a fully
-        // cached rerun report the first run's tokens as if they had been spent
-        // again, so it goes to `reused` instead.
-        mergeLedger(reused, cached.ledger)
-        cachedPages.add(pageIndex + 1)
-        // Re-seed the hint set from the cache, or a resumed run would transcribe
-        // the remaining pages against fewer furniture hints than a single run.
-        for (const hint of cached.furniture ?? []) furniture.add(hint)
-        emit({
-          phase: 'page',
-          page: pageIndex + 1,
-          total: pdf.pageCount,
-          position: positions.get(pageIndex) ?? null,
-          selectedTotal,
-          status: 'cached',
-        })
-        return
-      }
-      const result = await transcribePage({
-        host, pdf, pageIndex, totalPages: pdf.pageCount,
-        primary: primaryRoute, reviews: reviewRoutes,
-        dpi, maxTokens, sessionId, furniture: [...furniture], previousTail, signal, reasoningEfforts,
-        imagesDir, cropRegion: cropFigure, pageInkRatio: measureInk, textLayer,
-      })
-      pages[pageIndex] = result.page
-      figureAssets.push(...result.assets)
-      figureWarnings.push(...result.warnings)
-      if (result.layerRefusal !== null) {
-        layerRefusals.set(result.layerRefusal, (layerRefusals.get(result.layerRefusal) ?? 0) + 1)
-      }
-      mergeLedger(ledger, result.ledger)
-      for (const hint of result.furniture) furniture.add(hint)
-      // Only a page that actually produced book text may enter the resume cache,
-      // with one exception: a provably blank page (`blank-page`) is cached even
-      // though its block list is empty, because that empty list IS the answer.
-      // A cache entry is replayed as if it were an answer, so caching a 429, a
-      // cancellation or an empty reply from a page that has ink freezes the
-      // failure into the run's state: every later run would report `completed`
-      // while that page stays blank forever (B1, the silent-page-loss bug).
-      // Writing nothing is the choice made here - there is no stale file left to
-      // delete, and the next run sees a miss and transcribes the page again.
-      // `pageCacheable()` rejects the bad shapes: no blocks, a page carrying an
-      // `error`, and a page that is nothing but furniture (which `flattenPages()`
-      // drops, so it would still leave a hole in the book). A page still in flight
-      // when the run is cancelled is retried even if what it had produced so far
-      // parsed, because that text may be a truncated fragment.
-      if (!cancelled() && pageCacheable(result.page)) {
-        await writeCache(cache, pageIndex, result)
-      }
-      emit({
-        phase: 'page',
-        page: pageIndex + 1,
-        total: pdf.pageCount,
-        position: positions.get(pageIndex) ?? null,
-        selectedTotal,
-        status: result.page.degraded ? 'degraded' : result.page.reviewed ? 'reviewed' : 'ok',
-        chars: result.page.chars,
-        ms: result.page.ms,
-        tokens: result.ledger.total,
-      })
-    }
-
-    // The first pages run in order for two reasons: their page furniture seeds the
-    // hint list the rest of the book is transcribed against, and each one can be
-    // handed the real tail of the page before it, so the model's `continues` verdict
-    // is a decision rather than a guess. Inside the pool "the previous page" is not
-    // well defined — a neighbour may finish before or after its predecessor — so
-    // pool pages get no tail at all; a guessed one would make the output depend on
-    // completion order.
-    //
-    // With a page selection the same rule applies to the selection: its first
-    // pages run serially and each is handed the tail of the page before it *in the
-    // selection*. The prompt keeps announcing the document's page count (never the
-    // batch size), so the text a page is transcribed against does not depend on
-    // how the book was split - which is what lets a batched page and a whole-book
-    // page share one cache entry.
-    const seedCount = Math.min(SEED_PAGES, selectedTotal)
-    for (let position = 0; position < seedCount; position += 1) {
-      const index = selection.indices[position]
-      await transcribe(index, position === 0 ? null : pageTail(pages[selection.indices[position - 1]]))
-    }
-    await mapPool(selection.indices.slice(seedCount), concurrency, index => transcribe(index, null))
-
-    if (cancelled()) throw new Error('cancelled')
-
-    emit({ phase: 'assemble', pages: pdf.pageCount, selectedPages: selectedTotal })
-    const flattened = flattenPages(transcribedPages())
-    const chapters = buildChapters(flattened.blocks, { splitLevel, fallbackTitle: title })
-    // One line per distinct reason, so a book that kept every page on the image
-    // path says why without repeating itself 700 times.
-    const layerWarnings = layerWarningsOf(layerRefusals)
-    // What this run actually spent, plus what the cache let it skip. The same
-    // object is returned directly, so a caller that never reads the report file
-    // sees identical numbers. It is built before the "no book text" check
-    // because the diagnostic report written on that path bills the same spend:
-    // a failed conversion still cost tokens, and hiding that would be worse.
-    const tokens: RunTokens = {
-      ...ledger,
-      estimated: ledger.estimated === true,
-      reused: { ...reused },
-    }
-    // `buildChapters` always returns at least one chapter, so a zero-chapter
-    // book cannot happen; a document with no book text at all is still a real
-    // failure, and the message says which kind.
-    if (flattened.blocks.length === 0) {
-      const pagesWithBlocks = transcribedPages().filter(page => page.blocks.length > 0).length
-      const message = pagesWithBlocks === 0
-        ? 'no book text produced: every page came back empty (image-only scan, or every model call failed)'
-        : 'no book text produced: every block was page furniture'
-      // Diagnostics before the throw, deliberately. A failed page never enters
-      // the page cache, so once this process exits nothing else remembers why
-      // the model's answers did not become a book. Writing the report first is
-      // what turns one opaque sentence into a per-page record: the classification
-      // (`empty-blocks` / `unparsable` / `transport`) plus the opening of the
-      // model's own reply. `chapters: []` keeps the shape identical to a real
-      // report while saying, truthfully, that no chapter survived. It goes to the
-      // book's own directory like every other artifact, so a failed run leaves its
-      // diagnosis where the successful one would have left its book.
-      const report = buildReport({
-        input: inputPath, epubPath: null, reportPath, bookJsonPath: null,
-        bookDir, outputName, alongsideInput,
-        title, author, publisher, language, pdf, pages, flattened, chapters: [],
-        tokens, cachedPages, startedAt, primaryRoute, reviewRoutes, requestedDpi, dpi,
-        figuresExtracted: figureAssets.length, figureWarnings, pathWarnings, layerWarnings,
-        selection: selection.info, cover: false, coverWarning: null,
-        failed: true,
-      })
-      const diagnosis = await writeDiagnosticReport(reportPath, report)
-      throw new Error(`${message}; ${diagnosis}`)
-    }
-
-    // The chapter titles are decided by `buildChapters()` and are the only reliable
-    // statement of how each chapter is really titled, so they are handed to the
-    // renderer as well: a printed contents page is transcribed on its own, with no
-    // chapter context, and that is where the model slips (`回忆` for `回历`, 14
-    // entries of the real 764-page book). The contents pass is a deterministic match
-    // against these titles - never a string replacement - so the book's prose
-    // (`《巴布尔回忆录》`) is untouched. `buildChapters()` already ran, which is what
-    // makes the two-phase order here (decide the structure, then render it) enough.
-    const chapterTitles = chapters.map(chapter => chapter.title)
-    const epubChapters = chapters.map(chapter => ({
-      id: chapter.id,
-      title: chapter.title,
-      level: chapter.level,
-      html: renderChapterHtml(chapter, {
-        chapterTitles,
-        footnotePlacement: footnotePlacement === 'inline' ? 'inline' : 'chapter',
-        footnoteLinks: footnoteLinks !== false,
-        language,
-      }),
-    }))
-
-    // Pool pages finish in whatever order the model answers, so the assets would
-    // otherwise be pushed in completion order: sort by href (which starts with
-    // the page number) to keep the manifest ids and the zip entry order - and
-    // with them the EPUB bytes - independent of timing.
-    figureAssets.sort((left, right) => (left.href < right.href ? -1 : left.href > right.href ? 1 : 0))
-
-    // The cover is page 1 of the document rendered as a picture; it is not a
-    // member of the page selection and adds no page to the book (when the
-    // selection does include page 1, that page is transcribed like any other, and
-    // the cover render is a second, smaller read of the same page). A failure here
-    // costs the picture only: the text is already transcribed, and a conversion
-    // must not fail over a thumbnail.
-    let coverImage: CoverImage | null = null
-    let coverWarning: string | null = null
-    if (spec.cover === true) {
-      try {
-        coverImage = await renderCoverImage(pdf, renderCover)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        coverWarning = `page 1: the cover image could not be rendered (${reason.slice(0, 200)}); `
-          + 'the EPUB is written without a cover'
-      }
-    }
-    // The size the render actually produced, so the report can state it instead
-    // of repeating the 1400px target the page box and whole-DPI rounding may miss.
-    const coverSize = coverImage === null
-      ? null
-      : { width: coverImage.width ?? null, height: coverImage.height ?? null }
-    // The cover also lands on disk next to the book, so a user browsing the
-    // directory can see the shelf picture without unpacking the archive. The disk
-    // copy is a convenience: the EPUB already embeds the same bytes, so a write
-    // failure is a warning line, never a failed conversion.
-    if (coverImage !== null) {
-      try {
-        await writeFile(path.join(imagesDir, 'cover.png'), coverImage.data)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        pathWarnings.push(`the cover image could not be written next to the book (${reason.slice(0, 200)}); `
-          + 'the EPUB still embeds it')
-      }
-    }
-
-    const epubBytes = buildEpub({
-      title,
-      language,
-      author,
-      // `publisher` is optional: `build.js` writes `dc:publisher` only when one is
-      // given, and rejects nothing when the PDF carried none.
-      publisher,
-      identifier: `urn:uuid:${bookIdToUuid(bookId)}`,
-      // `dcterms:modified`: a real date (see above), never the fixed placeholder.
-      modified,
-      chapters: epubChapters,
-      // One manifest item per cropped figure. `buildEpub` encodes the href for
-      // the OPF and keeps the decoded name for the zip entry, so the manifest and
-      // the `../images/...` reference inside a chapter point at the same file.
-      assets: figureAssets,
-      // `null` when no cover was asked for (or the render failed): `buildEpub`
-      // then emits no cover page, no `cover-image` manifest property and no
-      // cover entry, exactly as before.
-      coverImage,
-    })
-
-    // `epubPath`, `reportPath` and `bookJsonPath` were resolved with the book's
-    // directory at the top of this run; all three live in it.
-    await writeFile(epubPath, epubBytes)
-
-    // Sidecar for the reading view, which does not unpack the EPUB: it gets the
-    // very chapters the archive was assembled from, so the two cannot disagree.
-    // `publisher`/`cover` are extra metadata the reader ignores; the fields it
-    // reads (title, language, chapters) keep their names and shapes.
-    const book = {
-      title, author, language, publisher, cover: coverImage !== null, chapters: epubChapters,
-    }
-    await writeFile(bookJsonPath, `${JSON.stringify(book, null, 2)}\n`)
-
-    const report = buildReport({
-      input: inputPath, epubPath, reportPath, bookJsonPath,
-      bookDir, outputName, alongsideInput,
-      title, author, publisher, language,
-      pdf, pages, flattened, chapters, tokens, cachedPages, startedAt,
-      primaryRoute, reviewRoutes, requestedDpi, dpi,
-      figuresExtracted: figureAssets.length, figureWarnings, pathWarnings, layerWarnings,
-      selection: selection.info, cover: coverImage !== null, coverSize, coverWarning,
-    })
-    await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`)
-    emit({ phase: 'done', epubPath, reportPath, tokens: ledger.total, pagesFailed: report.stats.pagesFailed })
-    return {
-      epubPath,
-      reportPath,
-      bookJsonPath,
-      report,
-      tokens,
-      // Same number as `report.stats.pagesFailed`, next to the report on purpose:
-      // a caller that logs only the returned paths would otherwise call a book
-      // with an empty page in it "completed".
-      pagesFailed: report.stats.pagesFailed,
-    }
-  } finally {
-    pdf.close()
-  }
-}
-
 /* -------------------------------------------------------------------------- */
 /* One page                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/**
- * One page job: everything {@link transcribePage} needs.
- */
-interface TranscribePageArgs {
-  host: HostPorts
-  pdf: PdfHandle
-  /** 0-based page index. */
-  pageIndex: number
-  /** Pages in the document, for the prompt. */
-  totalPages: number
-  primary: ModelRoute
-  reviews: readonly ModelRoute[]
-  dpi: number
-  maxTokens: number
-  sessionId: string
-  /** Furniture hints collected so far, in the order they were first seen. */
-  furniture: string[]
-  /** Tail of the page before this one, when it is known. */
-  previousTail: PromptPreviousTail | null
-  signal?: AbortSignal
-  /** `provider/model` to the reasoning level resolved for it at start-up. */
-  reasoningEfforts: ReadonlyMap<string, string>
-  /** Absolute directory the cropped figure PNGs are written to. */
-  imagesDir: string
-  /** Crop seam (`pdf.cropRegion` or a test replacement). */
-  cropRegion: CropRegion
-  /** Ink seam (`pdf.pageInkRatio` or a test replacement). */
-  pageInkRatio?: PageInkRatio
-  /**
-   * Whether a page carrying a trustworthy text layer may be transcribed from
-   * that text instead of a rendered image (see {@link assessTextLayer}).
-   */
-  textLayer: boolean
-}
 
 /** What one page contributed besides the record itself. */
 interface TranscribeOutcome {
@@ -1200,18 +496,6 @@ interface TranscribeOutcome {
    */
   layerRefusal: string | null
 }
-
-/**
- * Ceiling on the text-layer characters one page may send.
- *
- * A book page holds a few hundred to a few thousand characters; ten times that
- * means the "page" is really a whole document in one object (a title page with
- * the legal text of a corpus, a map legend, a table dumped as one stream). Such
- * a page is not worth reading from text at all - the image path renders it and
- * the model copes - so the pipeline declines the cheap path rather than inventing
- * a truncation rule that the book would then be built on.
- */
-const MAX_LAYER_INPUT_CHARS = 12000
 
 /**
  * The page's text-layer lines, as the text-only prompt prints them.
@@ -1232,16 +516,36 @@ const MAX_LAYER_INPUT_CHARS = 12000
 export function textLinesOf(blocks: readonly PdfBlock[]): PageTextLine[] {
   const out: PageTextLine[] = []
   for (const block of blocks) {
-    const lines: ReadonlyArray<{ text: string; size?: number }> = Array.isArray(block.lines) && block.lines.length > 0
+    const lines: ReadonlyArray<{ text: string; size?: number; x?: number; y?: number; w?: number; h?: number }>
+      = Array.isArray(block.lines) && block.lines.length > 0
       ? block.lines
       : [block]
     for (const line of lines) {
       const text = line.text.trim()
       if (text === '') continue
-      out.push(typeof line.size === 'number' && line.size > 0 ? { text, size: line.size } : { text })
+      const entry: PageTextLine = typeof line.size === 'number' && line.size > 0 ? { text, size: line.size } : { text }
+      // Per-line boxes when the build reports them; a block that omits them still
+      // has a block box, which is the best grouping hint left.
+      const box = geometryOf(line) ?? geometryOf(block)
+      if (box !== null) {
+        entry.x = box.x
+        entry.y = box.y
+        entry.w = box.w
+        entry.h = box.h
+      }
+      out.push(entry)
     }
   }
   return out
+}
+
+/** A finite geometry box, or null when the source carries none. */
+function geometryOf(source: { x?: number; y?: number; w?: number; h?: number }): { x: number; y: number; w: number; h: number } | null {
+  const numbers = [source.x, source.y, source.w, source.h]
+  if (!numbers.every(value => typeof value === 'number' && Number.isFinite(value))) return null
+  const [x, y, w, h] = numbers as [number, number, number, number]
+  if (w <= 0 || h <= 0) return null
+  return { x, y, w, h }
 }
 
 /**
@@ -1265,25 +569,6 @@ function imageSizeOf(block: { type: 'image'; attachment: unknown } | null): Page
     : null
 }
 
-/**
- * One human-readable line per distinct reason a page's own text layer was not read.
- *
- * Without this the fast path is invisible when it does not engage: a report says
- * every page came from `vlm+text-layer`, and nothing says whether that is because
- * the layer is an OCR overlay, because the build named no font, or because the
- * caller passed `textLayer: false`. The line is per reason rather than per page so
- * a 700-page book adds one sentence, not seven hundred.
- *
- * @param refusals - reason -> page count, as the run collected them.
- * @returns warning lines for `report.warnings`.
- */
-function layerWarningsOf(refusals: ReadonlyMap<string, number>): string[] {
-  const out: string[] = []
-  for (const [reason, count] of refusals) {
-    out.push(`${count} page(s) had a text layer that was not used, so their page image was transcribed instead: ${reason}`)
-  }
-  return out
-}
 
 /**
  * Transcribe one page, including retries, cross-review and figure extraction.
@@ -1294,244 +579,8 @@ function layerWarningsOf(refusals: ReadonlyMap<string, number>): string[] {
  * @returns the page record, its token spend, and the figure assets/warnings the
  *   page contributed.
  */
-async function transcribePage(args: TranscribePageArgs): Promise<TranscribeOutcome> {
-  const { host, pdf, pageIndex, totalPages, primary, reviews, dpi, maxTokens, sessionId, previousTail, signal } = args
-  const cropRegion = args.cropRegion
-  const imagesDir = args.imagesDir
-  // Resolved once per route at start-up (`resolveRoute`); forwarded to every call
-  // on this page so a retry and a review both use the same reasoning level.
-  const reasoningEfforts = args.reasoningEfforts
-  // `furniture` below is what this page emits; the incoming hint list gets its own
-  // name so the two cannot shadow each other.
-  const furnitureHints = args.furniture ?? []
-  const ledger: RunLedger = emptyLedger()
-  const pageStarted = Date.now()
-  // `extractPageTextDetailed` is the only variant that also reports whether the
-  // page carried a real text layer, and the source, the cross-review decision and
-  // (new) the choice of input all need that; the plain extractor leaves
-  // `hasText` undefined.
-  const baseline = pdf.extractPageTextDetailed(pageIndex)
-  // A page whose PDF carries the book's own text is transcribed from that text:
-  // the page image is then a second, much more expensive copy of information we
-  // already hold. `assessTextLayer()` is what makes the substitution safe - it
-  // refuses a synthetic (OCR) layer, one with no font evidence and one whose
-  // glyphs have no readable characters - and every refusal simply leaves the
-  // page on the image path below.
-  const layer = args.textLayer ? assessTextLayer(baseline.blocks, baseline.text) : null
-  let textLines: PageTextLine[] = []
-  let textOnly = layer !== null && layer.usable
-  if (textOnly) {
-    textLines = textLinesOf(baseline.blocks)
-    // A page too large to send as text is read from its image instead; see
-    // {@link MAX_LAYER_INPUT_CHARS}.
-    if (textLines.reduce((total, line) => total + line.text.length, 0) > MAX_LAYER_INPUT_CHARS) {
-      textOnly = false
-      textLines = []
-    }
-  }
 
-  // Only what this page actually needs: a text-layer page renders nothing, which
-  // is the saving (no render, no PNG, no upload) rather than a cosmetic detail.
-  let image: { type: 'image'; attachment: unknown } | null = null
-  if (!textOnly) {
-    const rendered = await pdf.renderPage(pageIndex, { dpi })
-    image = await imageBlock(host, rendered.png)
-  }
-  let imageSize = imageSizeOf(image)
-  let prompt = textOnly
-    ? textTranscriptionPrompt({
-      pageNumber: pageIndex + 1,
-      totalPages,
-      lines: textLines,
-      previousTail: previousTail ?? null,
-      furnitureHint: furnitureHints,
-    })
-    : transcriptionPrompt({
-      pageNumber: pageIndex + 1,
-      totalPages,
-      previousTail: previousTail ?? null,
-      furnitureHint: furnitureHints,
-    })
 
-  let attempt = await transcribeOnce({ host, route: primary, prompt, image, maxTokens, sessionId, signal, ledger, reasoningEfforts })
-  let verdict = checkPage(attempt.page, { baselineText: baseline.text })
-
-  // The text path only ever saves money; it must never cost a page. When the
-  // cheap call comes back with nothing usable at all (transport failure, no JSON,
-  // or a reasoning phase that ate the answer) the page is redone from the image,
-  // exactly as it would have been without this feature. A page that merely fails
-  // its sentinels is NOT re-done from the image: the model had the page's own text
-  // in front of it, so a dropped sentence is the model's doing and the picture
-  // would not have fixed it.
-  let fallbackNote: string | null = null
-  if (textOnly && attempt.page.failureKind !== null) {
-    const rendered = await pdf.renderPage(pageIndex, { dpi })
-    image = await imageBlock(host, rendered.png)
-    imageSize = imageSizeOf(image)
-    textOnly = false
-    fallbackNote = `the text-only call produced no usable answer (${attempt.page.error ?? attempt.page.failureKind}), `
-      + 'so the page was re-transcribed from its image'
-    prompt = transcriptionPrompt({
-      pageNumber: pageIndex + 1,
-      totalPages,
-      previousTail: previousTail ?? null,
-      furnitureHint: furnitureHints,
-    })
-    attempt = await transcribeOnce({ host, route: primary, prompt, image, maxTokens, sessionId, signal, ledger, reasoningEfforts })
-    verdict = checkPage(attempt.page, { baselineText: baseline.text })
-  }
-
-  if (!verdict.ok) {
-    // `prompt` must be passed again: a retry is a second full call, not a delta.
-    const retry = await transcribeOnce({
-      host, route: primary, prompt, image, maxTokens, sessionId, signal, ledger, reasoningEfforts,
-      extra: retryNote(verdict.issues.join('; ')),
-    })
-    const retryVerdict = checkPage(retry.page, { baselineText: baseline.text })
-    if (retryVerdict.ok || retry.page.blocks.length > attempt.page.blocks.length) {
-      attempt = retry
-      verdict = retryVerdict
-    }
-  }
-
-  const candidates: PageCandidate[] = [{ text: pageText(attempt.page), page: attempt.page }]
-  const models = [`${primary.provider}/${primary.model}`]
-  let reviewed = false
-  // A reviewer only helps where the primary's answer is in doubt. On a text-layer
-  // page the primary read the page's own characters, which is the strongest
-  // evidence any reviewer could be given.
-  if (needsCrossReview(verdict, textOnly || baseline.hasText)) {
-    for (const route of reviews) {
-      const extra = await transcribeOnce({ host, route, prompt, image, maxTokens, sessionId, signal, ledger, reasoningEfforts })
-      candidates.push({ text: pageText(extra.page), page: extra.page })
-      models.push(`${route.provider}/${route.model}`)
-    }
-    reviewed = candidates.length > 1
-  }
-
-  // The medoid can be a reviewer's page, so the sentinels run again on the text
-  // that actually enters the book: `ratio`, `issues` and `ok` describe the kept
-  // page, and a failed sentinel is never overwritten by a good agreement score.
-  const resolved = resolvePageRecord(candidates, { baselineText: baseline.text })
-  // `resolvePageRecord()` hands back one of the candidates it was given, and every
-  // candidate page here is an `AttemptPage`: the gate's wider `PageSnapshot` is
-  // the shape it ACCEPTS, not the shape it returns when fed these candidates.
-  const kept = resolved.page as AttemptPage
-  const blockList: StoredBlock[] = kept.blocks.map(plainBlock)
-  // Crop the figures of the page that actually enters the book. The kept attempt
-  // can be a reviewer's page, so cropping from the primary's boxes would embed
-  // one model's layout under another model's captions. Cropping is best-effort:
-  // a bad box must cost the picture, never the page (see `extractPageFigures`).
-  const figureResult = await extractPageFigures({
-    pageIndex, sourceBlocks: kept.blocks, targetBlocks: blockList, cropRegion, imagesDir,
-  })
-  // The kept attempt can be a reviewer's page, so the failure message comes from
-  // the page that actually wins - not from the primary call that was discarded.
-  // It stays on the page record because two things need it downstream: the
-  // report (a reader must be able to tell a blank page from an empty one) and
-  // the cache gate (a page with an error produced no book text).
-  const error = typeof kept.error === 'string' && kept.error !== '' ? kept.error : null
-  // Which of the four ways this page ended up without book text, so a report can
-  // count "the model said nothing", "the model said something unparsable", "the
-  // call itself died" and "the answer was crowded out by reasoning" apart instead
-  // of collapsing them into one number.
-  const failure = classifyFailure(kept)
-  // A reply with no blocks at all is normally a failed page - but on a page that
-  // is visually blank it is the correct answer. Ask the page's own ink how much
-  // was printed on it before calling this a failure: the model is right about a
-  // blank page, and charging it again on every rerun (a blank page was never
-  // cached) is what made a real 764-page run re-pay for page 34 in every batch.
-  // The measurement is taken only for this shape - zero blocks, parsed cleanly,
-  // no transport error - and a measurement that cannot run never turns a failure
-  // into a pass (see `blankPageVerdict`).
-  const blank = error === null && failure === 'empty-blocks' && blockList.length === 0
-    ? await blankPageVerdict(args.pageInkRatio, pageIndex)
-    : false
-  // A page with no book text keeps the opening of the model's own reply: the
-  // error message says what happened, `raw` is the only evidence of what the
-  // model actually produced. A healthy page stores nothing here - the full reply
-  // is a second copy of the book and would bloat every cache entry and report.
-  const raw = error !== null || failure !== null ? rawExcerpt(kept.raw) : ''
-  const page: PageRecord = {
-    page: pageIndex + 1,
-    // Three sources, kept apart because they cost three different things:
-    // `text-layer` paid for no page render at all, `vlm+text-layer` had a layer
-    // but read the image (a refused layer, or an OCR one), `vlm` is a plain scan.
-    source: textOnly ? 'text-layer' : baseline.hasText ? 'vlm+text-layer' : 'vlm',
-    chars: countableCharacters(kept.blocks),
-    baselineChars: baseline.text.replace(/\s+/g, '').length,
-    ratio: resolved.verdict.ratio,
-    // A blank page is a page the conversion got right, so it is `ok` and not
-    // degraded; the empty block list is a fact about the book, not a defect.
-    ok: blank ? true : resolved.ok,
-    reviewed,
-    agreement: resolved.agreement,
-    degraded: blank ? false : resolved.degraded,
-    issues: resolved.verdict.issues,
-    // `blank-page` rather than `empty-blocks`, so a report can tell a page that is
-    // really blank from one the model failed to read.
-    failure: blank ? BLANK_PAGE_FAILURE : failure,
-    blank,
-    error,
-    raw,
-    notes: kept.notes ?? '',
-    models,
-    finishKind: kept.finishKind ?? null,
-    truncated: kept.truncated === true,
-    // How much thinking the reply carried, in characters. Cheap to keep and the
-    // only surviving trace of a reasoning phase that produced no answer.
-    reasoningChars: Number.isInteger(kept.reasoningChars) ? kept.reasoningChars : 0,
-    image: imageSize,
-    blocks: blockList,
-    // The plates whose pixels were really written (`{ bbox, href, bytes }`).
-    // Empty when the page had no figure, when the model gave no usable box, or
-    // when every crop failed; the caption stays in `blocks` either way.
-    figures: figureResult.figures,
-    ms: Date.now() - pageStarted,
-  }
-  const furniture = blockList
-    .filter(block => block.type === 'header' || block.type === 'footer' || block.type === 'page-number')
-    .map(block => block.text.slice(0, 40))
-  return {
-    page,
-    ledger,
-    furniture,
-    assets: figureResult.assets,
-    warnings: figureResult.warnings,
-    // Only a page that HAD a text layer and was not read from it is worth a
-    // report line: a scan has no layer to decline, and a text-layer page was
-    // read the cheap way. The fallback note outranks the refusal reason - the
-    // layer was fine, the model was not.
-    layerRefusal: baseline.hasText && !textOnly ? fallbackNote ?? layer?.reason ?? null : null,
-  }
-}
-
-/** One figure-extraction job. */
-interface ExtractFiguresArgs {
-  /** 0-based page index. */
-  pageIndex: number
-  /**
-   * Kept blocks, boxes included. A malformed reply could have carried a null
-   * entry, which the JS guard below skips rather than crashing on.
-   */
-  sourceBlocks: readonly (NormalizedBlock | null)[]
-  /**
-   * The plain blocks stored on the page record, same order. Entries are read
-   * defensively: the JS checked for a missing one before writing the href.
-   */
-  targetBlocks: ReadonlyArray<StoredBlock | undefined>
-  /** Crop seam. */
-  cropRegion: CropRegion
-  /** Absolute directory for the PNG files. */
-  imagesDir: string
-}
-
-/** What one page's figure extraction produced. */
-interface ExtractFiguresResult {
-  assets: FigureAsset[]
-  figures: PageFigure[]
-  warnings: string[]
-}
 
 /**
  * Crop every figure the kept page asked for and attach it to the page record.
@@ -1545,55 +594,8 @@ interface ExtractFiguresResult {
  * Numbering is per page and follows document order (`fig-<page>-<n>.png`), so a
  * resumed run and a fresh one produce the same href for the same figure.
  */
-async function extractPageFigures(args: ExtractFiguresArgs): Promise<ExtractFiguresResult> {
-  const { pageIndex, sourceBlocks, targetBlocks, cropRegion, imagesDir } = args
-  const assets: FigureAsset[] = []
-  const figures: PageFigure[] = []
-  const warnings: string[] = []
-  let figureNumber = 0
-  for (let index = 0; index < sourceBlocks.length; index += 1) {
-    const block = sourceBlocks[index]
-    if (block === null || typeof block !== 'object' || block.type !== 'figure') continue
-    figureNumber += 1
-    const bbox = block.bbox
-    // No box is the documented fallback, not a failure: the model saw a caption
-    // but could not (or would not) place the picture, so the caption stands alone.
-    if (!Array.isArray(bbox)) continue
-    const name = `fig-${pageIndex + 1}-${figureNumber}.png`
-    const href = `images/${name}`
-    try {
-      const cropped = await cropRegion(pageIndex, bbox, { dpi: FIGURE_DPI })
-      const png = cropped?.png
-      if (!(png instanceof Uint8Array) || png.length === 0) {
-        throw new Error('cropRegion returned no PNG bytes')
-      }
-      await writeFile(path.join(imagesDir, name), png)
-      const target = targetBlocks[index]
-      if (target !== undefined) target.image = href
-      assets.push({ href, mediaType: 'image/png', data: png })
-      figures.push({ bbox: [...bbox], href, bytes: png.length })
-    } catch (error) {
-      warnings.push(figureWarning(pageIndex + 1, figureNumber, error))
-    }
-  }
-  return { assets, figures, warnings }
-}
 
-/** One figure-restore job. */
-interface RestoreFiguresArgs {
-  /** Cached page record. */
-  page: PageRecord
-  /** 0-based page index. */
-  pageIndex: number
-  /** Crop seam. */
-  cropRegion: CropRegion
-}
 
-/** What restoring one cached page's figures produced. */
-interface RestoreFiguresResult {
-  assets: FigureAsset[]
-  warnings: string[]
-}
 
 /**
  * Rebuild the figure assets of a page served from the resume cache.
@@ -1610,44 +612,6 @@ interface RestoreFiguresResult {
  * caption-only (with a warning and its image link removed, so the chapter cannot
  * point at a file the archive does not contain).
  */
-async function restoreCachedFigures(args: RestoreFiguresArgs): Promise<RestoreFiguresResult> {
-  const { page, pageIndex, cropRegion } = args
-  const assets: FigureAsset[] = []
-  const warnings: string[] = []
-  const figures: PageFigure[] = []
-  // A cache entry is untrusted JSON, so a null block is possible here even
-  // though this module never writes one; the JS guard below skipped it.
-  const blocks: Array<StoredBlock | null> = Array.isArray(page?.blocks) ? page.blocks : []
-  for (const stored of Array.isArray(page?.figures) ? page.figures : []) {
-    const href = typeof stored?.href === 'string' ? stored.href : ''
-    if (!/^images\/[A-Za-z0-9][A-Za-z0-9._-]*\.png$/.test(href)) continue
-    let data: Uint8Array | null = null
-    try {
-      const cropped = await cropRegion(pageIndex, stored.bbox, { dpi: FIGURE_DPI })
-      if (!(cropped?.png instanceof Uint8Array) || cropped.png.length === 0) {
-        throw new Error('cropRegion returned no PNG bytes')
-      }
-      data = cropped.png
-    } catch (error) {
-      warnings.push(figureWarning(pageIndex + 1, href, error))
-    }
-    if (data === null) {
-      const block = blocks.find(item => item !== null && typeof item === 'object' && item.image === href)
-      // The predicate already excluded a null entry, so the second half of this
-      // guard can never fire; it is here because `find` reports "no match" and
-      // "matched a null entry" with the same type otherwise.
-      if (block !== undefined && block !== null) delete block.image
-      continue
-    }
-    assets.push({ href, mediaType: 'image/png', data })
-    figures.push({ bbox: Array.isArray(stored.bbox) ? [...stored.bbox] : null, href, bytes: data.length })
-  }
-  // Keep the record in step with the book actually being built: a figure whose
-  // bitmap could not be recovered is dropped here, so `stats.figuresExtracted`
-  // counts embedded pictures rather than hopeful cache entries.
-  page.figures = figures
-  return { assets, warnings }
-}
 
 /**
  * One human-readable sentence about a figure that fell back to caption-only.
@@ -1670,29 +634,7 @@ export function figureWarning(page: number, label: number | string, error: unkno
 /* One model call                                                             */
 /* -------------------------------------------------------------------------- */
 
-/** One transcription call, with its prompt and its optional retry note. */
-interface TranscribeOnceArgs {
-  host: HostPorts
-  route: ModelRoute
-  prompt: TranscriptionPrompt
-  /** The page image; absent on the text-layer path, which sends text only. */
-  image?: { type: 'image'; attachment: unknown } | null
-  maxTokens: number
-  sessionId: string
-  signal?: AbortSignal
-  /** Retry instruction appended to the user turn, when this is a second attempt. */
-  extra?: string
-  /** `provider/model` to the reasoning level resolved for it at start-up. */
-  reasoningEfforts?: ReadonlyMap<string, string>
-  /** Ledger shared by every attempt on the page. */
-  ledger?: Ledger
-}
 
-/** One attempt's parsed page and the ledger it recorded its spend in. */
-interface TranscribeOnceResult {
-  page: AttemptPage
-  ledger: Ledger
-}
 
 /**
  * One model call plus parse, recording its spend in the caller's ledger.
@@ -1716,77 +658,6 @@ interface TranscribeOnceResult {
  *   (`'transport'`, `'unparsable'`, `'reasoning-budget'`, or `null`) so the caller
  *   can classify an empty page without re-parsing the model's reply.
  */
-async function transcribeOnce(args: TranscribeOnceArgs): Promise<TranscribeOnceResult> {
-  const { host, route, prompt, image, maxTokens, sessionId, signal, extra, reasoningEfforts } = args
-  const ledger: RunLedger = args.ledger ?? emptyLedger()
-  const user = extra === undefined ? prompt.user : `${prompt.user}\n${extra}`
-  const outcome = await callModel(host, {
-    provider: route.provider,
-    model: route.model,
-    system: prompt.system,
-    user,
-    // `undefined` (not `null`) is what `callModel` reads as "no image"; the
-    // text-layer path sends a text-only turn and never touches the store.
-    ...image === null || image === undefined ? {} : { image },
-    maxTokens,
-    // From the route's own capability report, never guessed: an unsupported level
-    // makes the Host throw UNSUPPORTED_REASONING_EFFORT.
-    reasoningEffort: reasoningEfforts?.get(`${route.provider}/${route.model}`),
-    // The provider's per-session routing header derives from this; it is never
-    // absent, and never different between two pages of the same book.
-    sessionId,
-    signal,
-  })
-  const usage = normalizeUsage(outcome.usage)
-  addUsage(ledger, usage, outcome.usage)
-  if (usage === null && outcome.text !== '') {
-    // Provider reported nothing usable; keep an estimate so the report is never
-    // blank. The image term is what the page image costs the model, so it is
-    // counted only when this turn actually carried one: a text-layer page sends
-    // no image and must not be billed for one in the fallback estimate.
-    const imageTokens = image === undefined || image === null ? 0 : 1200
-    const inputEstimate = estimateTokens(prompt.system) + estimateTokens(prompt.user) + imageTokens
-    const outputEstimate = estimateTokens(outcome.text)
-    ledger.input += inputEstimate
-    ledger.output += outputEstimate
-    ledger.total += inputEstimate + outputEstimate
-    ledger.estimated = true
-  }
-  const finishKind = outcome.finishKind ?? null
-  const truncated = outcome.truncated === true
-  const reasoningChars = Number.isInteger(outcome.reasoningChars) ? outcome.reasoningChars : 0
-  // `failureKind` is how a page that produced nothing says which kind of nothing:
-  // the call failed (transport), the reply never became JSON (unparsable), the
-  // answer was crowded out by reasoning (reasoning-budget), or the reply parsed
-  // and carried no blocks (classified by `classifyFailure()`).
-  if (outcome.error !== null) {
-    // A structured tag from `callModel` beats matching the error text: the same
-    // "no text" message means different fixes, and only the bridge knows which
-    // one happened.
-    const failureKind: FailureKind = outcome.failureKind === 'reasoning-budget' ? 'reasoning-budget' : 'transport'
-    return {
-      page: { blocks: [], notes: '', raw: '', error: outcome.error, failureKind, finishKind, truncated, reasoningChars },
-      ledger,
-    }
-  }
-  try {
-    const parsed = parsePageJson(outcome.text)
-    return { page: { ...parsed, raw: outcome.text, failureKind: null, finishKind, truncated, reasoningChars }, ledger }
-  } catch (error) {
-    // A truncated reply is not a malformed reply: name the token budget, or the
-    // report sends the reader hunting for a JSON bug that is really a size cap.
-    // `maxTokens` is the answer budget; the ceiling actually sent to the provider
-    // carries the reasoning headroom on top of it (see `REASONING_HEADROOM`).
-    const reason = error instanceof Error ? error.message : String(error)
-    const message = truncated
-      ? `${reason} (response stopped at maxTokens: ${maxTokens} + ${REASONING_HEADROOM} reasoning headroom)`
-      : reason
-    return {
-      page: { blocks: [], notes: '', raw: outcome.text, error: message, failureKind: 'unparsable', finishKind, truncated, reasoningChars },
-      ledger,
-    }
-  }
-}
 
 /** Concatenate a page's block text for similarity comparison. */
 function pageText(page: AttemptPage): string {
@@ -1818,12 +689,7 @@ export function pageTail(page: PageRecord | undefined): PromptPreviousTail | nul
 /* The report                                                                 */
 /* -------------------------------------------------------------------------- */
 
-/**
- * The report builder's inputs, i.e. what a run has in hand once it is done.
- *
- * `outputs` and `bookJsonPath` are null for the diagnostic report of a run that
- * produced no book: neither the EPUB nor the chapter list exists on that path.
- */
+
 export interface BuildReportArgs {
   input: string
   epubPath: string | null
@@ -2118,62 +984,7 @@ function reportPage(page: PageRecord): ReportPage {
   }
 }
 
-/**
- * Why one attempt ended up with no usable block list, or null when it is fine.
- *
- * The four shapes need different fixes, which is why they are told apart: a reply
- * that parsed into `blocks: []` means the model found no text where the book has
- * some (a scan problem or a prompt problem); a reply that never became JSON means
- * the wrong model answered or the answer was cut off; a call that failed before
- * returning anything (rate limit, timeout, an empty stream) never reached the
- * parser at all; and `reasoning-budget` is the call that worked but whose answer
- * was crowded out by the thinking phase, which a bigger `maxTokens` fixes rather
- * than a look at the provider.
- *
- * @param attempt - a page as `transcribeOnce()` returned it.
- * @returns the failure class.
- */
-function classifyFailure(attempt: AttemptPage | null | undefined): PageFailure | null {
-  const tagged = attempt?.failureKind
-  if (tagged === 'transport' || tagged === 'unparsable' || tagged === 'reasoning-budget') return tagged
-  // A cached page record (or any attempt that parsed cleanly) has no tag: an
-  // empty block list there is the `empty-blocks` case, a non-empty one is normal.
-  return Array.isArray(attempt?.blocks) && attempt.blocks.length > 0 ? null : 'empty-blocks'
-}
 
-/**
- * Decide whether a page the model answered with no blocks at all is truly blank.
- *
- * The ink share comes from {@link INK_DPI} rendering of the same page (see
- * `pageInkRatio()` in `src/pdf/index.js`): an empty content stream draws nothing,
- * so a blank page measures 0.000, while one line of body text already measures a
- * couple of percent. Below {@link BLANK_PAGE_INK_RATIO} the model's empty answer
- * is accepted as correct; at or above it the page keeps the old failure
- * behaviour.
- *
- * Failing to measure is NOT evidence of a blank page: a renderer error, a
- * non-numeric answer or a page handle that will not load all return false, so the
- * page stays the failure it was. The alternative - treating "we could not look"
- * as "there is nothing there" - would silently cache a page that may be full of
- * text as empty, which is exactly the silent-page-loss shape the cache gate
- * exists to prevent.
- *
- * @param measureInk - ink seam.
- * @param pageIndex - 0-based page index.
- * @returns true when the page is blank and the page record may say so.
- */
-async function blankPageVerdict(measureInk: PageInkRatio | undefined, pageIndex: number): Promise<boolean> {
-  if (typeof measureInk !== 'function') return false
-  let ratio: number
-  try {
-    // `await` on purpose: the real seam is synchronous, a test's may not be.
-    ratio = Number(await measureInk(pageIndex))
-  } catch {
-    return false
-  }
-  if (!Number.isFinite(ratio) || ratio < 0) return false
-  return Math.min(1, ratio) < BLANK_PAGE_INK_RATIO
-}
 
 /** Failure counts by class, with `other` for a page none of the four explain. */
 interface FailureCounts {
@@ -2207,42 +1018,7 @@ function failureCounts(failedPages: readonly { failure?: PageFailure | null }[])
   return counts
 }
 
-/**
- * The first {@link RAW_EXCERPT_CHARS} characters of a model reply, marked with an
- * ellipsis when there was more.
- *
- * One reply is a few kilobytes at most, but a report can describe thousands of
- * pages, and the field exists to show the shape of the answer - a refusal, prose,
- * a JSON object that parsed to nothing - not to archive it.
- *
- * @param value - model reply text.
- * @returns the excerpt.
- */
-function rawExcerpt(value: unknown): string {
-  const text = typeof value === 'string' ? value : ''
-  return text.length > RAW_EXCERPT_CHARS ? `${text.slice(0, RAW_EXCERPT_CHARS)}…` : text
-}
 
-/**
- * Write the diagnostic report of a run that produced no book text.
- *
- * Returns the clause for the error message instead of throwing: a write failure
- * (a read-only output directory) must not replace the conversion's own diagnosis
- * with an EACCES, and the message still names the path either way.
- *
- * @param reportPath - absolute path of the report to write.
- * @param report - report object.
- * @returns `diagnostics written to <path>`, or why it could not be.
- */
-async function writeDiagnosticReport(reportPath: string, report: Report): Promise<string> {
-  try {
-    await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`)
-    return `diagnostics written to ${reportPath}`
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
-    return `diagnostics could not be written to ${reportPath}: ${reason}`
-  }
-}
 
 /**
  * One human-readable sentence about the pages that produced no text, or null.
@@ -2313,9 +1089,9 @@ function failureBreakdown(failedPages: readonly PageRecord[]): string {
 }
 
 /**
- * True when a page is a measured blank page (see {@link blankPageVerdict}).
+ * True when a page is a measured blank page.
  *
- * The flag is written by `transcribePage()` and survives in the page cache, so a
+ * The flag is written when the page is stored and survives in the page cache, so a
  * cached blank page is recognised on every later run without measuring anything
  * again.
  *
@@ -2481,6 +1257,15 @@ export function parsePageList(expression: unknown, pageCount: number, optionName
     for (let page = first; page <= last; page += 1) pages.add(page)
   }
   return [...pages].sort((left, right) => left - right)
+}
+
+export interface PageSelection {
+  /** 0-based indices into the document. */
+  indices: number[]
+  /** The same pages, 1-based. */
+  pages: number[]
+  /** What the report echoes, or null for a whole-book run. */
+  info: PageSelectionInfo | null
 }
 
 /**
@@ -2695,6 +1480,9 @@ export function inputFingerprint(inputPath: string, info: { size?: number; mtime
  * @returns directory-safe settings segment, for example `100-fake_model`.
  */
 export function settingsFingerprint(dpi: number, route: ModelRoute): string {
+  // A model-free run says so in the directory name: no route took part in the
+  // text, so mixing it with a model's cache would misreport where pages came from.
+  if (route.provider === 'ocr' && route.model === 'ocr') return `${dpi}-ocr`
   return `${dpi}-${safeSegment(`${route.provider}/${route.model}`)}`
 }
 
@@ -2817,22 +1605,6 @@ function truncateDirectoryName(value: string): string {
   return stripTrailingDotsAndSpaces(characters.slice(0, MAX_BOOK_DIR_CHARS).join(''))
 }
 
-/**
- * Whether two paths name the same location.
- *
- * `path.resolve` normalises `..`, a trailing separator and the platform's
- * separators; `path.relative` is empty exactly when the two land on the same
- * entry, and on Windows it compares case-insensitively, which is what a
- * filesystem there does. Used for the "the artifact directory is the input file"
- * guard and for the report's `alongsideInput` flag.
- *
- * @param left - one path.
- * @param right - the other path.
- * @returns true when both resolve to the same location.
- */
-function isSamePath(left: string, right: string): boolean {
-  return path.relative(path.resolve(left), path.resolve(right)) === ''
-}
 
 /** Whether `target` exists and is a directory. */
 async function isDirectory(target: string): Promise<boolean> {
@@ -2840,7 +1612,7 @@ async function isDirectory(target: string): Promise<boolean> {
   return info !== null && info.isDirectory()
 }
 
-/** One book-directory preparation job. */
+
 export interface PrepareBookDirectoryArgs {
   /** Absolute directory this book's artifacts live in. */
   bookDir: string
@@ -2948,9 +1720,9 @@ export interface PageCache {
 }
 
 /**
- * One validated cache entry, as `writeCache()` writes it.
+ * One validated cache entry, as `writePageEntry()` stores it.
  *
- * Every field is written by {@link writeCache}, so an entry that reaches the
+ * Every field is written by {@link writePageEntry}, so an entry that reaches the
  * caller has all of them; `cacheProblem()` is what proves that.
  */
 export interface CacheEntry {
@@ -2968,25 +1740,6 @@ function cacheFile(dir: string, pageIndex: number): string {
   return path.join(dir, `${String(pageIndex + 1).padStart(5, '0')}.json`)
 }
 
-/**
- * Write one page's cache entry.
- *
- * Called only for pages that may be replayed as an answer (see
- * {@link pageCacheable}): a page that produced book text, or a measured blank
- * page whose entry carries `blocks: []` with `blank: true`.
- */
-async function writeCache(cache: PageCache, pageIndex: number, result: TranscribeOutcome): Promise<void> {
-  const payload = {
-    version: PROMPT_VERSION,
-    dpi: cache.dpi,
-    model: cache.model,
-    input: cache.inputKey,
-    page: result.page,
-    ledger: result.ledger,
-    furniture: result.furniture,
-  }
-  await writeFile(cacheFile(cache.dir, pageIndex), JSON.stringify(payload))
-}
 
 /**
  * Read one page's cache entry, or null when absent or not trustworthy.
@@ -3004,7 +1757,7 @@ async function writeCache(cache: PageCache, pageIndex: number, result: Transcrib
  * now the book's own folder, named after the file, and two different inputs with
  * the same file name (the same book re-downloaded, a corrected scan, another
  * volume with a generic name) land in the SAME folder. What separates them is the
- * fingerprint stored in every payload: `writeCache()` stamps each entry with
+ * fingerprint stored in every payload: `writePageEntry()` stamps each entry with
  * `input: inputKey`, `cacheProblem()` compares it with this run's key, and a
  * mismatch is a miss - and `readCache()` unlinks the file on the way out, so the
  * next run does not read the stale page again before rejecting it.
@@ -3099,9 +1852,8 @@ function cacheProblem(payload: unknown, cache: PageCache, pageIndex: number): st
  * Write one page entry from the page service.
  *
  * The agent-driven tools (`pdf2epub_submit`) own the page record themselves and
- * have no `TranscribeOutcome`; this writes the same payload `writeCache()` does,
- * so a page produced through the service and a page produced by `runConversion`
- * are interchangeable cache hits.
+ * have no `TranscribeOutcome`; this writes the same payload the cache reader
+ * validates, so every page of a book stays an interchangeable cache hit.
  *
  * @param cache - cache identity (directory, input fingerprint, dpi, model).
  * @param pageIndex - 0-based page index.
@@ -3130,7 +1882,7 @@ export async function writePageEntry(
 
 /**
  * Read one page entry from the page service, with the same validation (and the
- * same self-healing unlink) `runConversion` uses.
+ * same self-healing unlink) the cache reader always applies.
  *
  * @param cache - cache identity.
  * @param pageIndex - 0-based page index.
@@ -3151,23 +1903,6 @@ function range(start: number, end: number): number[] {
   return out
 }
 
-/**
- * Run `worker` over `items` with a fixed number of in-flight tasks.
- * @param items - work items.
- * @param limit - maximum concurrency.
- * @param worker - task body.
- */
-async function mapPool(items: readonly number[], limit: number, worker: (item: number) => Promise<void>): Promise<void> {
-  let cursor = 0
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const index = cursor
-      cursor += 1
-      await worker(items[index])
-    }
-  })
-  await Promise.all(runners)
-}
 
 /** Clamp a numeric option into range, falling back to the default when unusable. */
 function clamp(value: number | undefined, min: number, max: number): number {
@@ -3176,32 +1911,6 @@ function clamp(value: number | undefined, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(number)))
 }
 
-/**
- * The session identifier every model call of one run carries.
- *
- * The provider's routing header is mandatory (a missing `x-opencode-session` is
- * the `400 MissingSessionID` this was written for) but its value is opaque: it
- * only has to identify "one conversation" stably, so a derived id is a valid
- * answer where no real Session exists. Two sources, in order:
- *
- * 1. `spec.sessionId` - the caller's own id. The tool path puts the calling
- *    Agent's `SessionId` there (`index.js`), and a test or an advanced caller may
- *    pass a value explicitly. A blank or non-string value is ignored rather than
- *    forwarded: an empty header would be rejected the same way a missing one is.
- * 2. `pdf2epub-<bookId>` - the fallback for the paths that hold no Session (the
- *    panel's background job, a direct `runConversion()`): stable for every page
- *    of one book, different for a different book, and never random per page -
- *    a per-page id would route each page as a new conversation and pay for a
- *    cold prompt prefix on every one of them.
- *
- * @param explicit - `spec.sessionId`, when the caller supplied one.
- * @param bookId - the book's 12-hex path hash.
- * @returns the session routing identifier, never empty.
- */
-function resolveSessionId(explicit: unknown, bookId: string): string {
-  if (typeof explicit === 'string' && explicit.trim() !== '') return explicit.trim()
-  return `pdf2epub-${bookId}`
-}
 
 /** Derive a stable UUID-shaped identifier from the book hash. */
 export function bookIdToUuid(hex: string): string {

@@ -260,9 +260,8 @@ let serviceStamp = ''
  * Load the page service, busting the ESM cache when the file changed.
  *
  * A plugin reload re-evaluates only the entry module; a changed service file
- * must therefore get a new URL to be picked up. As with the old pipeline
- * loader, the stamp is the file's mtime (never `Date.now()`), so an untouched
- * install reuses one module object.
+ * must therefore get a new URL to be picked up. The stamp is the file's mtime
+ * (never `Date.now()`), so an untouched install reuses one module object.
  *
  * @returns the service module.
  */
@@ -396,8 +395,11 @@ function reviewListOf(source: Record<string, unknown>, tool: string): Array<{ bl
   })
 }
 
-/** An optional `pages: [{ page, blocks, notes? }]` argument, validated and capped. */
-function batchAnswersOf(source: Record<string, unknown>, tool: string): Array<{ page: number; blocks: unknown[]; notes?: string }> | undefined {
+/** An optional `pages: [{ page, blocks | blocksPath, notes? }]` argument, validated and capped. */
+function batchAnswersOf(
+  source: Record<string, unknown>,
+  tool: string,
+): Array<{ page: number; blocks?: unknown[]; blocksPath?: string; notes?: string }> | undefined {
   const value = source.pages
   if (value === undefined) return undefined
   if (!Array.isArray(value)) throw new Error(`${tool}: "pages" must be an array`)
@@ -408,10 +410,15 @@ function batchAnswersOf(source: Record<string, unknown>, tool: string): Array<{ 
   return value.map((item) => {
     const record = argsOf(item, `${tool}.pages[]`)
     if (!Number.isInteger(record.page)) throw new Error(`${tool}: each entry of "pages" needs an integer "page"`)
-    if (!Array.isArray(record.blocks)) throw new Error(`${tool}: each entry of "pages" needs a "blocks" array`)
+    const blocks = Array.isArray(record.blocks) ? record.blocks as unknown[] : undefined
+    const blocksPath = stringOf(record, 'blocksPath', `${tool}.pages[]`)
+    if (blocks === undefined && (blocksPath === undefined || blocksPath.trim() === '')) {
+      throw new Error(`${tool}: each entry of "pages" needs a "blocks" array or a "blocksPath"`)
+    }
     return {
       page: record.page as number,
-      blocks: record.blocks,
+      blocks,
+      blocksPath,
       notes: stringOf(record, 'notes', `${tool}.pages[]`),
     }
   })
@@ -493,7 +500,10 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
         properties: {
           input: { type: 'string', description: 'PDF to convert: an absolute path, or a path relative to the working directory.' },
           outputDir: { type: 'string', description: 'Directory for the book folder. Defaults to the plugin configuration, then to the PDF\'s own directory.' },
-          model: { type: 'string', description: 'Vision model route (provider/model) that transcribes the pages. Defaults to primaryModel from the plugin settings.' },
+          model: {
+            type: 'string',
+            description: 'Vision model route (provider/model) that transcribes the pages. Defaults to primaryModel; when that is empty too the run is model-free ("ocr"): pages are expected from ocr-source.py --layout and pdf2epub_page attaches no image.',
+          },
           dpi: { type: 'number', description: 'Page render DPI, 72-300; the effective value is capped at 150.' },
           pages: { type: 'string', description: 'Pages this run covers, as "1-5,31-35,73". Omit for the whole document. The page cache is shared across runs, so a batch and a later whole-book run reuse each other.' },
           excludePages: { type: 'string', description: 'Pages to leave out of the run, same syntax as pages; applied after pages.' },
@@ -652,6 +662,7 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
       name: 'pdf2epub_page',
       description: [
         'Return page input packages: a cached page comes back with cached=true and no model work; a text-layer page returns the per-page prompt only; a scanned page returns an image content block plus the prompt.',
+        'In a model-free run (no "model" and no primaryModel) the plugin transcribes a typeset page itself: mode "auto" carries a "blocksPath" ready for pdf2epub_submit, so no model call is needed. A scanned page in such a run comes back as mode "ocr" with no image, pointing at the OCR script.',
         'Ask for several pages at once with "pages": one call returns up to 8 packages, which is the cheapest way to transcribe a segment - every extra call is another turn that re-sends the whole conversation.',
         'Pass "redo": true to drop the cached answer of the requested pages first, so an already-cached page is rendered and transcribed again (the only way to correct a page already in the book).',
         'The prompt is the per-page user turn. Send it with the matching system prompt returned by pdf2epub_begin (system.image for an image page, system.text for a text page), then call pdf2epub_submit (or pdf2epub_submit with "pages" for the whole batch).',
@@ -684,8 +695,10 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
             page: { type: 'integer' },
             total: { type: 'integer' },
             cached: { type: 'boolean' },
-            mode: { type: 'string', enum: ['none', 'text', 'image'] },
+            mode: { type: 'string', enum: ['none', 'text', 'image', 'ocr', 'auto'] },
             prompt: { type: 'string' },
+            blocksPath: { type: 'string', description: 'Present on mode "auto": a blocks file to hand back to pdf2epub_submit unchanged.' },
+            chars: { type: 'integer', description: 'Present on mode "auto": non-whitespace characters the rules produced.' },
             image: {
               type: 'object',
               additionalProperties: true,
@@ -772,6 +785,10 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
             description: 'The transcribed block list: [{ type, text, continues?, bbox?, uncertain? }].',
             items: { type: 'object', additionalProperties: true },
           },
+          blocksPath: {
+            type: 'string',
+            description: 'Path to a JSON file holding the block list ({blocks:[...]} or [...]), instead of inline "blocks". Used by the OCR path so page text never round-trips through the conversation.',
+          },
           notes: { type: 'string', description: 'Optional one-line note from the model.' },
           pages: {
             type: 'array',
@@ -779,10 +796,11 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['page', 'blocks'],
+              required: ['page'],
               properties: {
                 page: { type: 'integer' },
                 blocks: { type: 'array', items: { type: 'object', additionalProperties: true } },
+                blocksPath: { type: 'string', description: 'A JSON file holding this page\'s blocks.' },
                 notes: { type: 'string' },
               },
             },
@@ -851,12 +869,16 @@ function defineServiceTools(ctx: PluginContext, settings: ResolvedConfig): Servi
         }
         const page = integerOf(input, 'page', 'pdf2epub_submit', true) as number
         const blocks = input.blocks
-        if (!Array.isArray(blocks)) throw new Error('pdf2epub_submit: "blocks" must be an array')
+        const blocksPath = stringOf(input, 'blocksPath', 'pdf2epub_submit')
+        if (!Array.isArray(blocks) && (blocksPath === undefined || blocksPath.trim() === '')) {
+          throw new Error('pdf2epub_submit: pass "blocks" (array) or "blocksPath" (string)')
+        }
         try {
           return await machine.submit(hostOf(ctx), settings, {
             runId,
             page,
-            blocks,
+            blocks: Array.isArray(blocks) ? blocks : undefined,
+            blocksPath,
             notes: stringOf(input, 'notes', 'pdf2epub_submit'),
             reviews: reviewList,
             image: imageOf(input.image),

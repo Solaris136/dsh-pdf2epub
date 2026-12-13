@@ -84,11 +84,11 @@
 
 走文本时不 `renderPage()`、不存 PNG，prompt 换成 `textTranscriptionPrompt()`（一行一条，行首印该行字号 `[15]`）。`PageRecord.source` 有三个值：`text-layer` / `vlm+text-layer` / `vlm`。
 
-旧 pipeline 里“文本调用失败才回退图片”的逻辑在页服务里变成：`page` 给的就是文本行或页图，模型答不出来就是 submit 被拒或没有提交；下一次 `page` 会重新给同一输入。
+“文本调用失败才回退图片”那条旧逻辑在页服务里变成：`page` 给的就是文本行或页图，模型答不出来就是 submit 被拒或没有提交；下一次 `page` 会重新给同一输入。
 
 ## 7. 装配
 
-`assemble` 的顺序与旧 pipeline 相同：`flattenPages → buildChapters → renderChapterHtml → buildEpub`，额外做两件事：
+`assemble` 的顺序是：`flattenPages → buildChapters → renderChapterHtml → buildEpub`，额外做两件事：
 
 1. **完整性闸门**：选中页任何一页没有合法缓存就返回 `ok:false` + `missingPages`，不写任何产物。
 2. **插图重裁**：缓存只存 `{bbox, href, bytes}`，装配时按同一 bbox 从页图重裁，保证同一份缓存装配出的 EPUB 字节一致（`buildEpub` 固定 zip 时间戳）。
@@ -105,9 +105,11 @@
 6. **文本层「读得通但读错」看不出来**：劣质 OCR 叠层只能靠 `textLayer: false` 重跑。
 7. **目录校正依赖印刷页码**：没有页码的条目不参与校正。
 
-## 9. 旧 pipeline 的位置
+## 9. `src/pipeline.ts` 还剩什么
 
-`src/pipeline.ts` 与 `src/host/bridge.ts` 仍保留 `runConversion()`（以及 `callModel()`）：它是旧的一次性工具的回归引擎，`test/e2e.mts` 靠它验证缓存、哨兵、装配和报告的全部旧行为。**它不在任何工具后面**，插件注册表里只有 `pdf2epub_*` 五个工具；`src/host/server.ts` 里旧的 `convertToCanonical` / `loadPipeline` / `parseSpec` 已删除。页服务与旧引擎共享缓存格式、哨兵、装配和报告代码，所以两边的页可以互相命中。
+一次性工具的 `runConversion()` 已经删掉，`src/pipeline.ts` 现在只留页服务与测试共用的那一半：页缓存格式（`writePageEntry` / `readPageEntry` / `pageCacheable`）、页选择（`resolvePageSelection` / `parsePageList`）、产物目录（`prepareBookDirectory`）、两份指纹（`inputFingerprint` / `settingsFingerprint`）、报告构造（`buildReport`），以及 `figureWarning` / `textLinesOf` / `pageTail` / `errorText` 几个小工具。插件注册表里仍然只有 `pdf2epub_*` 五个工具。
+
+`test/e2e.mts` 不再驱动任何「整本转写」入口：它用 `test/support/book-driver.mts` 把假宿主给的逐页块直接送进 `flattenPages → buildChapters → renderChapterHtml → buildEpub`（再加 `buildReport`），所以装配与渲染的回归仍然全在。缓存配额、token 账本、session 头、重试与复核这些机制由 `src/service/test.mts` 在页服务自己那一层验证。
 
 ## 10. 入口：五个工具 + skill，没有面板
 

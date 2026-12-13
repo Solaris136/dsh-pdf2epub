@@ -133,6 +133,28 @@ test('begin opens a run and reports every selected page as pending', async () =>
   assert.deepEqual(progress.nextPages, [1, 2, 3])
 })
 
+test('begin without a model opens a model-free OCR run', async () => {
+  const started = await begin(host as never, config, { input: pdf, outputDir: OUT })
+  assert.equal(started.model, 'ocr')
+  assert.ok(started.cacheDir.endsWith('150-ocr'))
+  assert.equal(started.cachedPages, 0)
+  const scanned = await page(host as never, config, started.runId, 2)
+  // No image, no prompt: a model-free run has no vision channel, and attaching
+  // the page would cost the very tokens the mode exists to save.
+  assert.equal(scanned.mode, 'ocr')
+  assert.equal(scanned.image, undefined)
+  assert.equal(scanned.prompt, undefined)
+  assert.ok(scanned.note?.includes('blocksPath'))
+  // A trustworthy text layer is transcribed by the rules: the blocks land in a
+  // file the caller can submit unchanged, so no model reads the page either.
+  const typeset = await page(host as never, config, started.runId, 1)
+  assert.equal(typeset.mode, 'auto')
+  assert.ok(typeset.blocksPath?.endsWith('00001.json'))
+  assert.ok((typeset.chars ?? 0) > 0)
+  const accepted = await submit(host as never, config, { runId: started.runId, page: 1, blocksPath: typeset.blocksPath })
+  assert.equal(accepted.accepted, true)
+})
+
 test('a page with a trustworthy text layer needs no image', async () => {
   const started = await begin(host as never, config, { input: pdf, model: 'test/vision', outputDir: OUT })
   const first = await page(host as never, config, started.runId, 1)
@@ -194,6 +216,37 @@ test('pageMany returns a whole segment and submitMany caches it in one call', as
   // A second batch is a pure cache replay: no page is asked for again.
   const replay = await pageMany(host as never, config, started.runId, [1, 2, 3])
   assert.deepEqual(replay.pages.map(entry => entry.cached), [true, true, true])
+})
+
+test('submit reads a block list from a file, so the OCR path never re-sends page text', async () => {
+  // A scan has no text layer: the layout parser writes the blocks, and the agent
+  // only hands over a path. The page record keeps the provenance distinct from
+  // an answer a model produced in this conversation.
+  const scanPdf = path.join(OUT, 'scan-book.pdf')
+  await writeFile(scanPdf, buildPdf([[], []]))
+  const started = await begin(host as never, config, {
+    input: scanPdf,
+    model: 'test/vision',
+    outputDir: path.join(OUT, 'scan'),
+  })
+  const directory = path.join(OUT, 'scan', 'blocks')
+  await mkdir(directory, { recursive: true })
+  const file = path.join(directory, '00001.json')
+  await writeFile(file, JSON.stringify({ page: 1, blocks: blocksFor(1) }))
+
+  const accepted = await submit(host as never, config, { runId: started.runId, page: 1, blocksPath: file })
+  assert.equal(accepted.accepted, true)
+  assert.equal(accepted.cached, false)
+  assert.deepEqual(accepted.issues, [])
+
+  const replay = await page(host as never, config, started.runId, 1)
+  assert.equal(replay.cached, true)
+  assert.equal(replay.record?.source, 'ocr')
+
+  await assert.rejects(
+    () => submit(host as never, config, { runId: started.runId, page: 2, blocksPath: path.join(directory, 'missing.json') }),
+    /cannot read blocksPath/,
+  )
 })
 
 test('redo drops a cached page so a corrected answer replaces the old one', async () => {
@@ -450,7 +503,15 @@ test('the tool layer registers five tools and drives a whole conversion', async 
     { runId, page: 1, blocks: blocksFor(1) }, {},
   ) as any
   assert.equal(submitted.accepted, true)
-  await byName.get('pdf2epub_submit')!.execute({ runId, page: 2, blocks: blocksFor(2) }, {})
+
+  // Page 2 arrives the OCR way: a file on disk, no inline blocks. The tool layer
+  // has to accept the path without the model-shaped answer next to it.
+  const blocksFile = path.join(OUT, 'tool-blocks-2.json')
+  await writeFile(blocksFile, JSON.stringify({ blocks: blocksFor(2) }))
+  const fromFile = await byName.get('pdf2epub_submit')!.execute(
+    { runId, page: 2, blocksPath: blocksFile }, {},
+  ) as any
+  assert.equal(fromFile.accepted, true)
   const progress = await byName.get('pdf2epub_status')!.execute({ runId }, {}) as any
   assert.equal(progress.cached, 2)
   assert.equal(progress.ready, true)

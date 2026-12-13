@@ -55,8 +55,3 @@ export interface AttachmentsService {
   saveImage(input: SaveImageInput): Promise<unknown>
 }
 
-/** The host slice `runConversion` consumes. */
-export interface HostPorts {
-  llm: LlmService
-  attachments: AttachmentsService
-}

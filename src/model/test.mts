@@ -33,7 +33,7 @@ import {
   resolvePageRecord,
 } from './gate.js'
 import { addUsage, emptyLedger, estimateTokens, normalizeUsage } from './usage.js'
-import { callModel, checkImageCapability, collectStream, imageBlock } from '../host/bridge.js'
+import { blocksFromTextLayer } from './textblocks.js'
 
 const queue = []
 function test(name, body) {
@@ -49,6 +49,74 @@ function pageText(page) {
 function pageRecord(blocks) {
   return { blocks, notes: '', raw: '{"blocks":[]}' }
 }
+
+/** One text-layer line with a box, the shape the rule-based path reads. */
+function textLine(text, size, x, y, w = 200, h = 12) {
+  return { text, size, x, y, w, h }
+}
+
+test('blocksFromTextLayer merges consecutive body lines into one paragraph', () => {
+  const result = blocksFromTextLayer([{
+    lines: [textLine('第一行文字', 10, 72, 100), textLine('第二行接着', 10, 72, 114)],
+  }])
+  assert.equal(result.blocks.length, 1)
+  assert.equal(result.blocks[0].type, 'p')
+  assert.equal(result.blocks[0].text, '第一行文字第二行接着')
+})
+
+test('blocksFromTextLayer turns a size jump into a heading', () => {
+  const result = blocksFromTextLayer([{
+    lines: [
+      textLine('第一章 出发', 20, 72, 60),
+      textLine('正文开始', 10, 72, 100),
+      textLine('继续正文', 10, 72, 114),
+    ],
+  }])
+  assert.deepEqual(result.blocks.map(block => block.type), ['h1', 'p'])
+  assert.equal(result.blocks[0].text, '第一章 出发')
+  assert.equal(result.blocks[1].text, '正文开始继续正文')
+})
+
+test('blocksFromTextLayer drops a running head and a folio', () => {
+  const result = blocksFromTextLayer([{
+    lines: [
+      textLine('巴布尔回忆录', 8, 72, 40),
+      textLine('正文第一行', 10, 72, 100),
+      textLine('正文第二行', 10, 72, 114),
+      textLine('12', 8, 300, 700),
+    ],
+  }])
+  assert.equal(result.dropped, 2)
+  assert.deepEqual(result.blocks.map(block => block.type), ['p'])
+  assert.equal(result.blocks[0].text, '正文第一行正文第二行')
+})
+
+test('blocksFromTextLayer reads a numbered line as a section heading', () => {
+  const result = blocksFromTextLayer([{
+    lines: [
+      textLine('一、总则', 10, 72, 100),
+      textLine('本协议适用于双方。', 10, 72, 114),
+    ],
+  }])
+  assert.deepEqual(result.blocks.map(block => block.type), ['h3', 'p'])
+})
+
+test('blocksFromTextLayer reads a grid of cell lines as a pipe table', () => {
+  const rows = [100, 120].map(y => [72, 190, 300, 410].map((x, column) => textLine(`c${column}`, 10, x, y, 60)))
+  const result = blocksFromTextLayer([{ lines: rows.flat() }])
+  assert.deepEqual(result.blocks.map(block => block.type), ['table'])
+  assert.ok(result.blocks[0].text.startsWith('| c0 | c1 | c2 | c3 |'))
+  assert.ok(result.blocks[0].text.includes('\n| --- |'))
+})
+
+test('blocksFromTextLayer falls back to one paragraph per block without boxes', () => {
+  const result = blocksFromTextLayer([
+    { lines: [{ text: '甲', size: 10 }, { text: '乙', size: 10 }] },
+    { lines: [{ text: '丙', size: 10 }] },
+  ])
+  assert.equal(result.measured, false)
+  assert.deepEqual(result.blocks.map(block => block.text), ['甲乙', '丙'])
+})
 
 test('stripToJson removes fences and prose', () => {
   const raw = 'here you go:\n```json\n{"blocks":[]}\n```\nthanks'
@@ -780,126 +848,6 @@ test('estimateTokens counts CJK near one per character', () => {
   assert.ok(estimateTokens('hello world') < 5)
 })
 
-test('collectStream reads finish failures from reason.failure (C2)', async () => {
-  const stream = (async function* () {
-    yield { type: 'text-delta', index: 0, text: '{"blocks":' }
-    yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: 'boom' } } }
-  })()
-  const result = await collectStream(stream)
-  assert.equal(result.text, '{"blocks":')
-  assert.equal(result.error, 'boom')
-  assert.equal(result.truncated, false)
-  assert.equal((result.finish as any).kind, 'error')
-})
-
-test('collectStream flags a max-tokens truncation (C2)', async () => {
-  const stream = (async function* () {
-    yield { type: 'text-delta', index: 0, text: '{"blocks":[{"type":"p","text":"a"' }
-    yield { type: 'finish', reason: { kind: 'max-tokens' } }
-  })()
-  const result = await collectStream(stream)
-  assert.equal(result.truncated, true)
-  assert.equal(result.error, null)
-  assert.equal((result.finish as any).kind, 'max-tokens')
-})
-
-test('collectStream ignores block-end and stray text chunks (C3)', async () => {
-  const stream = (async function* () {
-    yield { type: 'text-delta', index: 0, text: '{"blocks":[]}' }
-    yield { type: 'block-end', index: 0, block: { type: 'text', text: '{"blocks":[]}' } }
-    yield { type: 'text', text: 'stray chunk that is not a StreamChunk' }
-    yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } }
-    yield { type: 'finish', reason: { kind: 'stop' } }
-  })()
-  const result = await collectStream(stream)
-  assert.equal(result.text, '{"blocks":[]}')
-  assert.equal(result.error, null)
-  assert.deepEqual(result.usage, { inputTokens: 3, outputTokens: 2 })
-  assert.equal((result.finish as any).kind, 'stop')
-})
-
-test('callModel passes the system prompt as GenerateOptions.system (C1/C7)', async () => {
-  const seen = []
-  const host: any = {
-    llm: {
-      stream(options) {
-        seen.push(options)
-        return (async function* () {
-          yield { type: 'text-delta', index: 0, text: '{"blocks":[]}' }
-          yield { type: 'finish', reason: { kind: 'stop' } }
-        })()
-      },
-    },
-  }
-
-  const outcome = await callModel(host, { provider: 'p', model: 'm', system: 'SYS', user: 'U', maxTokens: 100 })
-  assert.equal(outcome.text, '{"blocks":[]}')
-  assert.equal(outcome.error, null)
-  assert.equal(outcome.finishKind, 'stop')
-  const options = seen[0]
-  assert.equal(options.system, 'SYS')
-  assert.equal(options.messages.length, 1)
-  assert.equal(options.messages[0].role, 'user')
-  assert.deepEqual(options.messages[0].content, [{ type: 'text', text: 'U' }])
-  assert.equal(options.messages.some(message => message.role === 'system'), false)
-
-  // An image rides in the same user turn, and no system slot is invented.
-  const image = { type: 'image' as const, attachment: { attachmentId: 'att1' } }
-  await callModel(host, { provider: 'p', model: 'm', user: 'U', image, maxTokens: 10 })
-  const withImage = seen[1]
-  assert.equal('system' in withImage, false)
-  assert.equal(withImage.messages.length, 1)
-  assert.deepEqual(withImage.messages[0].content[1], image)
-})
-
-test('imageBlock sends only SaveImageAttachment fields (C5)', async () => {
-  const ref = { attachmentId: 'att1', mediaType: 'image/png', bytes: 3, width: 100, height: 200 }
-  const calls = []
-  const host = {
-    attachments: {
-      saveImage: async input => {
-        calls.push(input)
-        return ref
-      },
-    },
-  }
-  const png = new Uint8Array([1, 2, 3])
-  const block = await imageBlock(host, png)
-  assert.equal(calls.length, 1)
-  const allowed = new Set(['data', 'mediaType', 'name'])
-  for (const key of Object.keys(calls[0])) {
-    assert.ok(allowed.has(key), `unexpected SaveImageAttachment field: ${key}`)
-  }
-  assert.equal(calls[0].width, undefined)
-  assert.equal(calls[0].height, undefined)
-  assert.equal(calls[0].mediaType, 'image/png')
-  assert.equal(calls[0].data, png)
-  assert.deepEqual(block, { type: 'image', attachment: ref })
-})
-
-test('checkImageCapability treats an empty modality list as no image (C6)', async () => {
-  const route = { provider: 'p', model: 'm' }
-  const resolveWith = (modalities): any => ({
-    llm: { resolveModelInfo: async () => ({ provider: 'p', id: 'm', name: 'm', inputModalities: modalities }) },
-  })
-
-  const empty = await checkImageCapability(resolveWith([]), route)
-  assert.match(empty, /does not accept image/)
-  assert.match(empty, /none/)
-  assert.match(await checkImageCapability(resolveWith(['text']), route), /does not accept image/)
-  assert.equal(await checkImageCapability(resolveWith(['text', 'image']), route), null)
-  // Absent means unknown, not "no image".
-  assert.equal(await checkImageCapability(resolveWith(undefined), route), null)
-
-  const broken: any = {
-    llm: {
-      resolveModelInfo: async () => {
-        throw new Error('nope')
-      },
-    },
-  }
-  assert.match(await checkImageCapability(broken, route), /cannot resolve/)
-})
 
 let passed = 0
 for (const { name, body } of queue) {

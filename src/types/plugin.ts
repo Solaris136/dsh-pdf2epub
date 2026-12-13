@@ -65,10 +65,10 @@ export interface ResolvedConfig {
 }
 
 /**
- * One conversion request for the legacy one-shot pipeline.
+ * The book a run reads and the page selection it covers.
  *
- * Only `runConversion` (and its regression suite) uses this now; the agent
- * tools take their arguments through `src/service/service.ts` instead.
+ * The agent tools take the rest of their arguments through
+ * `src/service/service.ts`; only the selection resolver here reads this shape.
  */
 export interface ConversionSpec {
   /** PDF path: absolute, or relative to the working directory. */
@@ -115,53 +115,4 @@ export interface ConversionSpec {
   sessionId?: string
 }
 
-/**
- * One progress event emitted by `runConversion` (`onProgress`).
- *
- * The agent-driven page service does not use this: progress is read through
- * `pdf2epub_status`.
- */
-export interface ConversionProgressEvent {
-  /** Wall-clock time the event was produced (`Date.now()`). */
-  at: number
-  /** `start` | `page` | `assemble` | `done`. */
-  phase: string
-  /** Pages in the PDF (`start`). */
-  pages?: number
-  /** Pages covered by this run (`start`). */
-  selectedPages?: number
-  /** Output directory for this run (`start`). */
-  outputDir?: string
-  /** Per-book directory the artifacts are written to (`start`). */
-  bookDir?: string
-  /** 1-based page number being reported (`page`). */
-  page?: number
-  /** Page's position inside the selected batch (`page`). */
-  position?: number
-  /** Pages in the selected batch (`page`). */
-  selectedTotal?: number
-  /** Page verdict: `cached` | `ok` | `reviewed` | `degraded` (`page`). */
-  status?: string
-  /** Characters produced for the page (`page`). */
-  chars?: number
-  /** Milliseconds spent on the page (`page`). */
-  ms?: number
-  /** Running token total (`page`/`done`). */
-  tokens?: number
-  /** Absolute EPUB path (`done`). */
-  epubPath?: string
-  /** Absolute report path (`done`). */
-  reportPath?: string
-}
 
-/** What `runConversion` resolves to. */
-export interface PipelineResult {
-  /** Absolute path of the written EPUB. */
-  epubPath: string
-  /** Absolute path of the JSON report. */
-  reportPath: string
-  /** Absolute path of the JSON chapter list. */
-  bookJsonPath: string
-  /** The report object as written (shape owned by the pipeline). */
-  report: unknown
-}

@@ -19,6 +19,7 @@ pdf2epub_begin  →  pdf2epub_status  →  pdf2epub_page / pdf2epub_submit  → 
 - `pdf2epub_begin` 的 `model` 必须是**能读图片**的 `provider/model`。插件在 begin 时会向宿主确认这条路由是否声明图像输入；不支持会直接拒绝。
 - 如果你自己的模型就能读图，可以不派子代理，自己循环 `page → submit`。书大时这会吃满你的上下文，通常不划算。
 - 否则用 `subagent` 派子代理，并在派发时**显式指定同一个 `provider/model`**（`subagent` 的 `provider` / `model` 参数）。子代理必须是视觉模型，否则它看到的只是占位文本。
+- 扫描件还能**一个模型都不找**：`begin` 不传 `model`（且设置里 `primaryModel` 为空）就是纯 OCR 运行，见第 7 节的版面解析通道。这时 `pdf2epub_page` 对没有文本层的页不发图。
 
 ## 1. begin：建 run，拿协议
 
@@ -26,6 +27,7 @@ pdf2epub_begin  →  pdf2epub_status  →  pdf2epub_page / pdf2epub_submit  → 
 pdf2epub_begin(input="/abs/book.pdf", model="provider/vision-model", pages="1-40")
 ```
 
+- `model` 可以省略：省略（且 `primaryModel` 为空）就是**纯 OCR 运行**——缓存目录叫 `150-ocr`，页记录 `source` 记 `ocr`，整本没有模型调用。纯 OCR 运行里 `page` 对没有文本层的页回 `mode: "ocr"`（不附页图），对文本层可信的页回 `mode: "auto"` 加一个 `blocksPath`——那条规则是确定性的，把文件原样交给 `submit` 就行。要整本强制走 OCR，`begin` 传 `textLayer: false`。
 - `pages` / `excludePages` 决定这次 run 覆盖哪些页；省略就是整本。**页缓存按书和设置共享**，所以一批的缓存会被后面的批次和最终整本 run 复用。
 - 返回 `runId`（之后每个工具都要带）、页数、已缓存/待转页数、`system.image` 与 `system.text` 两段系统提示、书眉提示。
 - **书名、作者、出版社、封面、语言、分章深度都只在 begin 生效**（`title` / `author` / `publisher` / `cover` / `language` / `splitLevel`），`assemble` 只接 `runId`。想要带元数据与封面的成品，收尾也要重新 `begin` 一次再 `assemble`——命中缓存，零模型调用。
@@ -133,17 +135,31 @@ node skills/pdf2epub/glossary-audit.mjs <book>/pages/<cacheKey> --fix --only 旧
 
 ### 扫描件没有文本层时：OCR 当输入源
 
-两步：渲染成 PNG，再把图变成「按阅读顺序排好的文字行」。之后走的就是文本层那条通道（同样的 `system.text`）：
+两步：渲染成 PNG，再让 OCR 把图变成页内容。**优先走版面解析**——它直接给出块（标题、正文段、脚注、表格、插图框），脚本按标签映射成插件的 block，这一段完全不需要模型：
 
 ```text
 node skills/pdf2epub/render-pages.mjs --pdf book.pdf --pages 1-8 --out work/png --manifest work/pages.json
-python skills/pdf2epub/ocr-source.py --manifest work/pages.json --out work/ocr.json
+python skills/pdf2epub/ocr-source.py --manifest work/pages.json --out work/blocks --layout
+pdf2epub_submit(runId, pages=[{page: 1, blocksPath: "work/blocks/00001.json"}, ...])
 ```
 
 - 只有**远端**这一条路：PaddleOCR 官方 API（免费额度）。在插件设置页填一个 OCR API Key 就行，本地不装模型、不占 CPU，返回的是行框。`pdf2epub_begin` 的 `ocr.ready` 为 true 即配好；报 401 说明 Key 不对或过期，重取一个。
-- 几何由脚本负责：页边距里的书眉页码按位置丢，两栏按「没有一行横穿页心」识别后分栏重排，行框高度量化成字号档位。
+- `blocksPath` 让插件自己读文件：页文字不进对话，八页批次也只有八个路径。缺文件或脚本写了 `error` 的页会被直接拒，不会偷偷进书。
+- 映射是纯规则：`doc_title`/`paragraph_title` → 标题，`text` → 段落，`footnote` → 页脚注，`header`/`footer`/`number` → 页眉页脚页码（装配时丢弃），`image`/`chart` → 插图（框归一化后交给插件裁图），`table` → 管道表格。钻进正文的外侧叶码按「行左边缘在版心外 + 行首是数字加字母」剔掉，两种写法都认：`55a 人的欺骗之词`（带空格）和 `42a金，白银…`（贴着下一个字）；版面模型漏标页码时，再从行框里把页边距中的纯叶码补成 `page-number`。
+- 页记录的 `source` 写成 `ocr`，和模型转写的 `vlm` 分开记账。
+- 版面模型对合并单元格并不总对，表格页值得单独核对；页脚注的跨页续接（`continues`）它也判断不了。
+- 已经写好的页会跳过：整本跑到一半断了，重跑同一条命令只补缺的页；要重做某一页就删掉它的 `blocks/NNNNN.json`，或者加 `--force`。
+- 这条映射没有任何模型参与，所以改完先跑一次离线自检：`python skills/pdf2epub/ocr-source.py --check`（不联网、不读 Key，几毫秒）。它固定的是两个真实缺陷的回归——粘连叶码漏网、漏标的页码消失。
 
-> 注意：OCR 产出的行目前只能绕过 `pdf2epub_page` 直接 `submit`，页记录会写成 `vlm`、拿不到上一页结尾（跨页续接会退化）。要让 OCR 成为一等输入，得给 `page` 加外部 `lines` 入口。
+散行模式（不加 `--layout`）仍然保留：输出「按阅读顺序排好的文字行」，分块交给模型判断，适合版面模型认不出结构的书，或需要按分栏重排的索引页：
+
+```text
+python skills/pdf2epub/ocr-source.py --manifest work/pages.json --out work/ocr.json
+```
+
+> 注意：现在 `begin` 可以完全不传路由；缓存目录会记成 `150-ocr`，这条路里没有任何模型调用。
+
+反过来，**有文本层**的书也有一条零模型路：纯 OCR 运行里 `page` 直接按规则转写（字号跳档、行距、首行缩进、页边距、表格基线），返回 `mode: "auto"` 和 `blocksPath`，照原样 `submit` 即可。规则保守——判不出结构的一律留在原段落里；诗歌、多栏索引不识别，少于三列的表格按段落处理。
 
 ## 8. 省 token 的三条硬规则
 
@@ -154,7 +170,7 @@ python skills/pdf2epub/ocr-source.py --manifest work/pages.json --out work/ocr.j
 ## 不要做的事
 
 - 不要为了分批复制、改名或切片 PDF：输入指纹含绝对路径、大小和 mtime，一变整本缓存作废。
-- 不要在没调用 `pdf2epub_page` 的页上直接 `submit`：工具会按页号校验，但答案必须来自这一页的输入。
+- 不要在没调用 `pdf2epub_page` 的页上直接 `submit`——**除非**走 OCR：那条路的输入是这一页渲染出来的 PNG，脚本产出的 `blocksPath` 就是它的答案。
 - 不要在 `status.ready` 为 false 时反复 `assemble`；先补 `missingPages`。
 - 不要手改 `pages/` 下的缓存 JSON：用 `redo` 重转，或者用 `assemble` 重装。手改会让 `chars` 等记账字段和正文不一致。
 - 不要把 `system.image` / `system.text` 删掉或改写后再给子代理：它们和缓存里的 `PROMPT_VERSION` 是一套。

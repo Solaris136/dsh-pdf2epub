@@ -82,6 +82,19 @@ export interface PdfLine {
   size?: number;
   /** Font name, when the build reports one. */
   font?: string;
+  /**
+   * The line's box in page points, when the build reports one.
+   *
+   * A page whose text layer is read without a model has no picture to look at:
+   * the only typographic signal left is the face, the size and where the line
+   * sits. `y` gaps split paragraphs, `x` indents mark a new one, and the outer
+   * margins are where running heads and folios live. Optional because some
+   * builds omit it; a mapper must degrade to block-level boxes when absent.
+   */
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
 }
 
 /** One structured-text block: its text and its box in page points. */
@@ -379,6 +392,16 @@ function blockFromJson(block: unknown): PdfBlock {
     text = joinText(text, lineText);
     const face = nodeFont(lineRecord) ?? (Array.isArray(spans) ? firstLineFont(spans) : null);
     const entry: PdfLine = { text: lineText };
+    // mupdf writes the line box as `bbox: [x0, y0, x1, y1]`; a build that omits
+    // it leaves the four fields undefined rather than zero, so the mapper can
+    // tell "no geometry" from "a line at the origin".
+    const lineBox = bboxToBox(lineRecord?.bbox);
+    if (lineBox.w > 0 && lineBox.h > 0) {
+      entry.x = lineBox.x;
+      entry.y = lineBox.y;
+      entry.w = lineBox.w;
+      entry.h = lineBox.h;
+    }
     if (face !== null) {
       if (face.name !== '') {
         faces.set(face.name, (faces.get(face.name) ?? 0) + 1);

@@ -916,9 +916,17 @@ export async function openPdf(filePath: string): Promise<PdfHandle> {
           const channels = Math.max(1, components - alpha);
           const pixels = pixmap.getPixels();
           let ink = 0;
-          for (let y = 0; y < height; y += 1) {
+          // Exclude the outermost 2% frame: scan edge lines and platen shadows
+          // live there and can alone exceed the blank threshold on an otherwise
+          // empty verso (e.g. a 1px black strip down the right edge is ~0.5% of
+          // the page). Book text never sits in the outer 2%.
+          const marginX = Math.floor(width * 0.02);
+          const marginY = Math.floor(height * 0.02);
+          const countedWidth = Math.max(1, width - marginX * 2);
+          const countedHeight = Math.max(1, height - marginY * 2);
+          for (let y = marginY; y < height - marginY; y += 1) {
             const row = y * stride;
-            for (let x = 0; x < width; x += 1) {
+            for (let x = marginX; x < width - marginX; x += 1) {
               const at = row + x * components;
               // Ink means "at least one colour channel is not paper white". With
               // the DeviceGray render that is the single sample; the loop also
@@ -928,7 +936,7 @@ export async function openPdf(filePath: string): Promise<PdfHandle> {
               }
             }
           }
-          return ink / (width * height);
+          return ink / (countedWidth * countedHeight);
         } finally {
           destroy(pixmap);
         }

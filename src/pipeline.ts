@@ -782,7 +782,7 @@ export function buildReport(args: BuildReportArgs): Report {
   // on its own (`stats.pagesBlank`) and kept out of every failure count and
   // warning, so a run that hit three real blank pages reports no failure at all.
   const blankPages = list.filter(page => isBlankPage(page))
-  const failedPages = list.filter(page => !isBlankPage(page) && !pageHasBookText(page))
+  const failedPages = list.filter(page => !isBlankPage(page) && !pageCacheable(page))
   // One count per failure class: the four causes have different fixes, so the
   // report must not fold them into `pagesFailed` alone. Their sum can stay below
   // `pagesFailed` - a reply that is nothing but page furniture fails without
@@ -1145,12 +1145,16 @@ export function pageHasBookText(page: unknown): boolean {
 /**
  * True when a page may be written to the resume cache.
  *
- * This is {@link pageHasBookText} plus the one exception the blank-page fix
+ * This is {@link pageHasBookText} plus two exceptions. The blank-page fix
  * needs: a measured blank page is cached with `blocks: []` and `blank: true`,
  * because that empty list is the correct answer and re-transcribing it on every
  * run is pure cost. The exception cannot be used to smuggle a failure in: the
  * record must still carry no `error` and must really have zero blocks, so a page
- * that came back with a truncated reply or a 429 is still never cached.
+ * that came back with a truncated reply or a 429 is still never cached. The
+ * second exception is the plate page of an illustrated book: no prose at all,
+ * but a figure that was actually cropped (`figures` with an `href`) is book
+ * content, and dropping the page would lose the picture *and* block assembly
+ * forever, since no transcription of it can ever produce prose.
  *
  * @param page - a page record.
  * @returns true when the page may enter the cache.
@@ -1159,6 +1163,12 @@ export function pageCacheable(page: unknown): boolean {
   if (isBlankPage(page)) {
     const record = page as { error?: unknown; blocks?: unknown }
     return (record.error ?? null) === null && Array.isArray(record.blocks) && record.blocks.length === 0
+  }
+  const record = page as { error?: unknown; figures?: unknown }
+  if ((record.error ?? null) === null && Array.isArray(record.figures)
+    && record.figures.some(figure => figure !== null && typeof figure === 'object'
+      && typeof (figure as { href?: unknown }).href === 'string' && (figure as { href: string }).href !== '')) {
+    return true
   }
   return pageHasBookText(page)
 }
@@ -1840,7 +1850,7 @@ function cacheProblem(payload: unknown, cache: PageCache, pageIndex: number): st
     || typeof (block as { type?: unknown }).type !== 'string'
     || typeof (block as { text?: unknown }).text !== 'string')
   if (malformed) return 'malformed block'
-  if (!pageHasBookText(page)) return 'no book text'
+  if (!pageCacheable(page)) return 'no book text'
   return null
 }
 

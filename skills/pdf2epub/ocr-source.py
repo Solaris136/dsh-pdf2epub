@@ -37,6 +37,7 @@ out（版面）: 一个目录，每页写 `00012.json`：
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import sys
@@ -130,6 +131,10 @@ class AistudioEngine:
 
     `prunedResult` 里的键名随产线版本在 snake_case / camelCase 之间摆，所以这里
     递归找名字，不写死层级：只要有一处 `rec_texts` + 一处框列表就能读出。
+
+    一图一单是服务端硬限制（2026-12 实测三形态）：`file` 字段重复放多文件
+    只处理第一个，`files` 字段 400、zip 打包 400。所以并发只能靠多作业
+    并行提交（`--workers`），不要试图把多页塞进一个作业。
 
     令牌来自插件设置页（`~/.dsh-pdf2epub/ocr-credentials.json`）；申请入口
     https://aistudio.baidu.com/paddleocr ，令牌在
@@ -781,8 +786,19 @@ def blocks_of_layout(pruned):
             content, removed = strip_folios(content, lines, width)
             folios += removed
         if label in ('image', 'chart'):
-            block = {'type': 'figure', 'text': content.strip()}
             bbox = layout_box(entry.get('block_bbox'), width, height)
+            if bbox is None:
+                # 有框但小得离谱 = 出版社徽标/装饰小方块，不是插图；留个无框
+                # 图块只会把误读的乱码当图注写进正文，直接丢弃。
+                raw = entry.get('block_bbox')
+                if isinstance(raw, list) and len(raw) == 4 and width and height:
+                    try:
+                        x0, y0, x1, y1 = [float(value) for value in raw]
+                        if 0 <= (x1 - x0) / width * ((y1 - y0) / height) < 0.02:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+            block = {'type': 'figure', 'text': content.strip()}
             if bbox is not None:
                 block['bbox'] = bbox
             blocks.append(block)
@@ -807,17 +823,23 @@ def blocks_of_layout(pruned):
     return blocks, {'folios': folios, 'recovered': recovered}
 
 
-def run_layout(engine, manifest, out_dir, force=False):
+def run_layout(engine, manifest, out_dir, force=False, workers=1, retries=1):
     """逐页跑版面解析，每页写一个 blocks 文件（给 submit 的 `blocksPath`）。
 
     已经写好的页直接跳过：一整本书中途断掉，重跑同一条命令只补缺的页，不会把
     已经付过的 OCR 额度再付一遍。要重做某一页，删掉那个文件，或者加 `--force`。
+
+    远端每页是一个异步作业（提交后轮询到完成），单页常要几十秒；作业之间没有
+    依赖且服务端并行处理，所以 `--workers N` 用线程池同时压 N 页，墙上时间约
+    按 N 的倍数缩短。线程只等网络，引擎实例没有可变状态，可以共享。远端偶发
+    500 是常态，所以失败页默认自动再跑一轮（`--retries`），不用整本重跑命令。
     """
     if not out_dir:
         return fail(None, '--layout 需要 --out 目录')
     os.makedirs(out_dir, exist_ok=True)
-    failures = 0
+    workers = max(1, int(workers or 1))
     skipped = 0
+    tasks = []
     for entry in manifest.get('pages', []):
         png = entry.get('png')
         page = entry.get('page')
@@ -834,8 +856,13 @@ def run_layout(engine, manifest, out_dir, force=False):
                 skipped += 1
                 sys.stdout.write('page %s: already done -> %s\n' % (page, target))
                 continue
+        tasks.append((entry, target))
+
+    def process(task):
+        entry, target = task
+        page = entry.get('page')
         try:
-            results = engine.layout(png)
+            results = engine.layout(entry.get('png'))
             if not results:
                 raise RuntimeError('作业没有返回版面结果')
             blocks, stats = blocks_of_layout(results[0])
@@ -845,17 +872,51 @@ def run_layout(engine, manifest, out_dir, force=False):
                        'blocks': blocks}
             with open(target, 'w', encoding='utf-8') as fh:
                 json.dump(payload, fh, ensure_ascii=False, indent=1)
-            sys.stdout.write('page %s: %d blocks (%d folio(s) removed, %d recovered) -> %s\n'
-                             % (page, len(blocks), stats['folios'], stats['recovered'], target))
+            return True, 'page %s: %d blocks (%d folio(s) removed, %d recovered) -> %s\n' % (
+                page, len(blocks), stats['folios'], stats['recovered'], target)
         except Exception as error:  # noqa: BLE001 - 单页失败不该中断整批
-            failures += 1
             with open(target, 'w', encoding='utf-8') as fh:
                 json.dump({'version': VERSION, 'page': int(page), 'error': str(error)},
                           fh, ensure_ascii=False)
-            sys.stderr.write('page %s failed: %s\n' % (page, error))
+            return False, 'page %s failed: %s\n' % (page, error)
+
+    def run_pass(current):
+        failed = []
+        if workers > 1 and len(current) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                by_future = {pool.submit(process, task): task for task in current}
+                for future in as_completed(by_future):
+                    try:
+                        ok, message = future.result()
+                    except Exception as error:  # noqa: BLE001 - 写错误文件本身都失败了
+                        failed.append(by_future[future])
+                        sys.stderr.write('page failed: %s\n' % error)
+                        continue
+                    if ok:
+                        sys.stdout.write(message)
+                    else:
+                        failed.append(by_future[future])
+                        sys.stderr.write(message)
+        else:
+            for task in current:
+                ok, message = process(task)
+                if ok:
+                    sys.stdout.write(message)
+                else:
+                    failed.append(task)
+                    sys.stderr.write(message)
+        return failed
+
+    pending = tasks
+    for attempt in range(max(0, int(retries or 0)) + 1):
+        if not pending:
+            break
+        if attempt:
+            sys.stdout.write('retrying %d failed page(s), pass %d\n' % (len(pending), attempt + 1))
+        pending = run_pass(pending)
     if skipped:
         sys.stdout.write('skipped %d page(s) already on disk\n' % skipped)
-    return 1 if failures else 0
+    return 1 if pending else 0
 
 
 def run_checks():
@@ -960,6 +1021,23 @@ def run_checks():
     ])
     want('统计', (stats['folios'], stats['recovered']), (0, 0))
 
+    # 11. 过小图块（出版社徽标）丢弃；正常面积的图块保留并带框。
+    pruned_small = {
+        'width': 1000,
+        'height': 1400,
+        'parsing_res_list': [
+            {'block_label': 'image', 'block_content': '徽标乱码', 'block_bbox': [900, 900, 950, 950]},
+            {'block_label': 'image', 'block_content': '', 'block_bbox': [100, 200, 600, 800]},
+            {'block_label': 'text', 'block_content': '正文。'},
+        ],
+        'overall_ocr_res': {'rec_texts': [], 'dt_polys': []},
+    }
+    blocks, _stats = blocks_of_layout(pruned_small)
+    want('徽标小图块丢弃、正常图块保留', [(block['type'], block.get('bbox')) for block in blocks], [
+        ('figure', [0.1, 0.1429, 0.6, 0.5714]),
+        ('p', None),
+    ])
+
     if problems:
         for problem in problems:
             sys.stderr.write('FAIL %s\n' % problem)
@@ -987,6 +1065,10 @@ def main():
                         help='layout parsing: write one blocks JSON per page instead of lines')
     parser.add_argument('--force', action='store_true',
                         help='layout mode: redo pages whose blocks file already exists')
+    parser.add_argument('--workers', type=int, default=1,
+                        help='layout mode: process pages in parallel (remote jobs run concurrently server-side) — recommended 8 for a whole book')
+    parser.add_argument('--retries', type=int, default=3,
+                        help='layout mode: extra passes over failed pages (remote 500s are usually transient); default 3, so a page is tried up to 4 times in one run')
     parser.add_argument('--check', action='store_true',
                         help='offline self-check of the layout -> block mapping (no network, no token)')
     parser.add_argument('--selftest', action='store_true')
@@ -1025,7 +1107,7 @@ def main():
         return fail(error_out, str(error))
 
     if args.layout:
-        return run_layout(engine, manifest, args.out, args.force)
+        return run_layout(engine, manifest, args.out, force=args.force, workers=args.workers, retries=args.retries)
 
     dpi = manifest.get('dpi') or 200
     pages = {}

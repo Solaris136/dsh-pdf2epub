@@ -31,23 +31,6 @@ export interface VolatileRef<T> {
  * shape for the regression suite.
  */
 export interface ResolvedConfig {
-  /** Default vision model route (`provider/model`) for `pdf2epub_begin`. */
-  primaryModel: string
-  /** Requested page render DPI, already clamped to 72..300. */
-  dpi: number
-  /** Heading level that starts a new chapter, clamped to 1..6. */
-  splitLevel: number
-  /** Language tag written into the EPUB. */
-  language: string
-  /** Footnote layout for the assembled book. */
-  footnotePlacement: FootnotePlacement
-  /** Link footnote markers to their notes (and back) in `chapter` mode. */
-  footnoteLinks: boolean
-  /**
-   * Read a page from its PDF text layer instead of its image when the layer
-   * holds the book's own text. Off forces every page through the image path.
-   */
-  textLayer: boolean
   /**
    * AI Studio access token for the PaddleOCR official API, the plugin page's
    * one OCR setting.

@@ -31,7 +31,7 @@
     "NOTICE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/wrap-client.mjs",
     "build:test": "tsc -p tsconfig.test.json",
     "prepare": "npm run build",
     "pretest": "npm run build && npm run build:test",

@@ -24,6 +24,13 @@ const HARNESS = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HARNESS, '..', '..', '..')
 const CLIENT = path.join('dist', 'client.js')
 const SOURCE = readFileSync(path.join(ROOT, CLIENT), 'utf8')
+// The shipped bundle is IIFE-wrapped so the GUI sync path can re-execute it in
+// the main realm without global lexical redeclaration errors. This harness
+// reaches bundle internals (scopeCss, rewriteImages, ...) as globals, so it
+// evaluates the unwrapped body; registration behaviour is identical.
+const RUN_SOURCE = SOURCE.startsWith('(function () {\n')
+  ? SOURCE.slice('(function () {\n'.length, SOURCE.lastIndexOf('\n})();') + 1)
+  : SOURCE
 
 const results = []
 let skipped = 0
@@ -138,7 +145,7 @@ function boot(options: any = {}) {
     HTMLElement: class HTMLElement {},
     console,
   }
-  runInNewContext(SOURCE, sandbox, { filename: CLIENT })
+  runInNewContext(RUN_SOURCE, sandbox, { filename: CLIENT })
 
   const requireStub = (specifier) => {
     required.push(specifier)

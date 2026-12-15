@@ -13,7 +13,7 @@
  * where the platform honours it, and removed as soon as the field is cleared.
  */
 
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 
@@ -69,7 +69,9 @@ export function ocrReady(apiKey?: string): boolean {
  * failure must not take the plugin down - OCR is an optional path, and a book
  * without it still converts through the vision model.
  *
- * @param apiKey - the `ocrApiKey` setting.
+ * @param apiKey - the `ocrApiKey` setting; `undefined` (no field at all)
+ *   leaves any existing file untouched, only an explicit empty string
+ *   clears it.
  * @param warn - optional logger for the failure case.
  * @returns whether a usable key exists, and the file's path.
  */
@@ -78,8 +80,14 @@ export function syncOcrCredentials(
   warn?: (message: string) => void,
 ): { ready: boolean; path: string } {
   const target = credentialsPath()
-  const ready = ocrReady(apiKey)
-  const key = typeof apiKey === 'string' ? apiKey : ''
+  if (apiKey === undefined) {
+    // No key field at all (a caller that never had the setting, e.g. a test
+    // harness): leave any existing file alone. Only an explicit empty string
+    // means the user cleared the field on the plugin page.
+    return { ready: existsSync(target), path: target }
+  }
+  const key = apiKey.trim()
+  const ready = ocrReady(key)
   if (key === '') {
     // An env-var token needs no file, and clearing the field should not leave
     // one behind: the file is only ever a cache of the plugin-page setting.

@@ -16,11 +16,11 @@
  *   escape-href.epub  sample plus a manifest image whose href climbs out of the zip
  *   nav-subdir.epub   sample with the nav moved to OEBPS/nav/nav.xhtml
  *   garbage.epub      not a zip at all
- *   big-image.epub    one 2 MiB + image, which the route must skip
- *   oversize.epub     a 64 MiB + 1 file, created and deleted inside the run
+ *   big-image.epub    one 2 MiB + image (above the old cap; inlined now)
+ *   oversize.epub     a 20 GiB + 1 file, created and deleted inside the run
  *
  * The zip-bomb guard (`MAX_EXPANDED_BYTES`) is not exercised here because it
- * needs a 256 MiB + payload; it was verified by hand with a 307 kB archive that
+ * needs a 20 GiB + payload; it was verified by hand with a 307 kB archive that
  * declares 300 MiB, which answers 413 in ~20 ms.
  *
  * Usage: node test/harness/epub-route-check.mjs
@@ -128,8 +128,9 @@ async function invoke(request) {
 }
 
 /** Call the route for one path, through the trusted Host. */
-function callFor(target) {
-  return invoke(trusted(queryParam(target)))
+function callFor(target, chapterId = undefined) {
+  const extra = chapterId === undefined ? '' : `&chapter=${encodeURIComponent(chapterId)}`
+  return invoke(trusted(queryParam(target) + extra))
 }
 
 /** A `.epub`-named file that does not exist. */
@@ -206,7 +207,7 @@ const sampleBytes = buildEpub({
   language: 'zh-CN',
   identifier: 'urn:uuid:00000000-0000-4000-8000-000000000000',
   chapters: [
-    { id: CHAPTER_IDS[0], title: CHAPTER_TITLES[0], level: 1, html: `<h1>${CHAPTER_TITLES[0]}</h1><p>第一段。</p>` },
+    { id: CHAPTER_IDS[0], title: CHAPTER_TITLES[0], level: 1, html: `<h1>${CHAPTER_TITLES[0]}</h1><p>第一段。</p><img src="../images/fig1.png" alt="插图"/>` },
     { id: CHAPTER_IDS[1], title: CHAPTER_TITLES[1], level: 2, html: `<h1>${CHAPTER_TITLES[1]}</h1><p>第二段。</p>` },
     { id: CHAPTER_IDS[2], title: CHAPTER_TITLES[2], level: 1, html: `<h1>${CHAPTER_TITLES[2]}</h1><p>第三段。</p>` },
   ],
@@ -249,7 +250,7 @@ await writeFile(NO_MIMETYPE, remap(sampleEntries, name => (name === 'mimetype' ?
 const GARBAGE = missingEpub('garbage.epub')
 await writeFile(GARBAGE, Buffer.from('this is definitely not a zip archive\n'))
 
-/* One image above the 2 MiB inline cap. */
+/* One image above the old 2 MiB inline cap (caps now sit at 20 GiB). */
 const hugeImage = new Uint8Array(2 * 1024 * 1024 + 4096)
 randomFillSync(hugeImage)
 const BIG_IMAGE = missingEpub('big-image.epub')
@@ -257,7 +258,7 @@ await writeFile(BIG_IMAGE, buildEpub({
   title: '大图小书',
   language: 'zh-CN',
   identifier: 'urn:uuid:00000000-0000-4000-8000-000000000001',
-  chapters: [{ title: '唯一章', html: '<h1>唯一章</h1><p>正文。</p>' }],
+  chapters: [{ title: '唯一章', html: '<h1>唯一章</h1><p>正文。</p><img src="../images/huge.png" alt="大图"/>' }],
   assets: [{ href: 'images/huge.png', mediaType: 'image/png', data: hugeImage }],
 }))
 
@@ -281,10 +282,10 @@ subdirEntries['OEBPS/content.opf'] = strToU8(
 )
 await writeFile(NAV_SUBDIR, pack(subdirEntries))
 
-/* A .epub larger than the 64 MiB route cap (truncated, so no 64 MiB write). */
+/* A .epub larger than the 20 GiB route cap (truncated, so no 20 GiB write). */
 const OVERSIZE = missingEpub('oversize.epub')
 await writeFile(OVERSIZE, 'x')
-await truncate(OVERSIZE, 64 * 1024 * 1024 + 1)
+await truncate(OVERSIZE, 20 * 1024 * 1024 * 1024 + 1)
 
 /* -------------------------------------------------------------------------- */
 /* 1. fence                                                                   */
@@ -312,11 +313,11 @@ assert.equal(book.chapters.length, 3)
 assert.deepEqual(book.chapters.map(chapter => chapter.id), ['ch001', 'ch002', 'ch003'])
 assert.deepEqual(book.chapters.map(chapter => chapter.title), CHAPTER_TITLES)
 assert.deepEqual(book.chapters.map(chapter => chapter.href), CHAPTER_HREFS)
-for (const [index, chapter] of book.chapters.entries()) {
-  assert.ok(chapter.html.includes(`<h1>${CHAPTER_TITLES[index]}</h1>`), `chapter ${index} body fragment`)
-  assert.ok(!/<(?:html|head|body)\b/i.test(chapter.html), `chapter ${index} still carries a document wrapper`)
+for (const chapter of book.chapters) {
+  assert.equal(chapter.html, '', 'meta chapters are lazy stubs')
 }
-ok('2  GET /epub -> 200 JSON, 3 chapters in spine order', `ids ${book.chapters.map(chapter => chapter.id).join(',')}`)
+assert.deepEqual(book.images, [])
+ok('2  GET /epub -> 200 JSON meta, 3 chapter stubs in spine order', `ids ${book.chapters.map(chapter => chapter.id).join(',')}`)
 
 /* -------------------------------------------------------------------------- */
 /* 3. toc: 3 entries with nested levels                                       */
@@ -342,14 +343,19 @@ ok('4  css is non-empty and carries the stylesheet', `${book.css.length} chars`)
 /* 5. images inline as data URLs                                              */
 /* -------------------------------------------------------------------------- */
 
-assert.ok(Array.isArray(book.images))
-assert.equal(book.images.length, 1)
-const figure = book.images[0]
+const firstChapter = await callFor(SAMPLE, 'ch001')
+assert.equal(firstChapter.status, 200)
+assert.equal(firstChapter.json.chapters.length, 1)
+assert.ok(firstChapter.json.chapters[0].html.includes(`<h1>${CHAPTER_TITLES[0]}</h1>`), 'chapter body fragment')
+assert.ok(!/<(?:html|head|body)\b/i.test(firstChapter.json.chapters[0].html), 'chapter still carries a document wrapper')
+assert.ok(Array.isArray(firstChapter.json.images))
+assert.equal(firstChapter.json.images.length, 1)
+const figure = firstChapter.json.images[0]
 assert.equal(figure.href, 'OEBPS/images/fig1.png')
 assert.equal(figure.mediaType, 'image/png')
 assert.ok(figure.data.startsWith('data:image/'))
 assert.deepEqual(decodeDataUrl(figure.data), Buffer.from(imageBytes))
-ok('5  one image inlined as a data: URL that round-trips', `${figure.data.length} chars`)
+ok('5  chapter fetch inlines only its image as a data: URL that round-trips', `${figure.data.length} chars`)
 
 /* -------------------------------------------------------------------------- */
 /* 6-8. path refusals                                                         */
@@ -386,7 +392,8 @@ assert.deepEqual(
   ['book/text/ch-one.xhtml', 'book/text/ch-two.xhtml', 'book/text/ch-three.xhtml'],
 )
 assert.deepEqual(alternate.json.toc.map(entry => entry.href), alternate.json.chapters.map(chapter => chapter.href))
-assert.equal(alternate.json.images[0].href, 'book/images/fig1.png')
+const alternateChapter = await callFor(ALTERNATE, 'ch001')
+assert.equal(alternateChapter.json.images[0].href, 'book/images/fig1.png')
 assert.ok(alternate.json.css.includes('text-indent'), 'css must still resolve relative to book/')
 ok('9  OPF at book/content.opf is found through META-INF/container.xml')
 
@@ -434,18 +441,18 @@ assert.equal(garbage.json.ok, false)
 assert.match(garbage.json.error, /not a readable EPUB/)
 ok('13 a .epub that is not a zip -> 415 JSON', garbage.json.error)
 
-const bigImage = await callFor(BIG_IMAGE)
+const bigImage = await callFor(BIG_IMAGE, 'ch001')
 assert.equal(bigImage.status, 200)
 assert.equal(bigImage.json.ok, true)
 assert.equal(bigImage.json.chapters.length, 1)
-assert.equal(bigImage.json.images.length, 0)
-assert.equal(bigImage.json.skippedImages, 1)
-ok('14 an image above 2 MiB is skipped and counted', `skippedImages=${bigImage.json.skippedImages}`)
+assert.equal(bigImage.json.images.length, 1)
+assert.equal(bigImage.json.skippedImages ?? 0, 0)
+ok('14 an image above the old 2 MiB cap is inlined now', `${bigImage.json.images[0].data.length} chars`)
 
-const escaped = await callFor(ESCAPE)
+const escaped = await callFor(ESCAPE, 'ch001')
 assert.equal(escaped.status, 200)
 assert.equal(escaped.json.ok, true)
-assert.equal(escaped.json.chapters.length, 3)
+assert.equal(escaped.json.chapters.length, 1)
 assert.deepEqual(escaped.json.images.map(image => image.href), ['OEBPS/images/fig1.png'])
 assert.ok(!escaped.json.images.some(image => image.href.includes('..')))
 ok('15 an href that climbs out of the archive resolves to nothing', 'only the in-book image is inlined')
@@ -453,11 +460,16 @@ ok('15 an href that climbs out of the archive resolves to nothing', 'only the in
 const oversize = await callFor(OVERSIZE)
 assert.equal(oversize.status, 413)
 assert.equal(oversize.json.ok, false)
-assert.match(oversize.json.error, /larger than 67108864 bytes/)
+assert.match(oversize.json.error, /larger than 21474836480 bytes/)
 await unlink(OVERSIZE)
-ok('16 a file above 64 MiB -> 413 before it is read', oversize.json.error)
+ok('16 a file above 20 GiB -> 413 before it is read', oversize.json.error)
 
-for (const result of [wrongSuffix, absent, traversal, garbage, oversize]) {
+const missingChapter = await callFor(SAMPLE, 'ch999')
+assert.equal(missingChapter.status, 404)
+assert.equal(missingChapter.json.ok, false)
+assert.match(missingChapter.json.error, /chapter ch999 not found/)
+
+for (const result of [wrongSuffix, absent, traversal, garbage, oversize, missingChapter]) {
   assert.equal(result.json.ok, false, 'an error body must say ok: false')
   assert.equal(typeof result.json.error, 'string')
   assert.match(result.type ?? '', /^application\/json/)
@@ -473,6 +485,7 @@ assert.deepEqual(navSubdir.json.toc.map(entry => entry.level), [1, 2, 1])
 assert.deepEqual(navSubdir.json.toc.map(entry => entry.title), CHAPTER_TITLES)
 assert.deepEqual(navSubdir.json.chapters.map(chapter => chapter.title), CHAPTER_TITLES)
 ok('18 a nav in its own folder resolves its links against the nav document')
+ok('19 an unknown chapter id -> 404', missingChapter.json.error)
 
 console.log('')
 console.log(`GET ${EPUB}?path=<absolute .epub>  (resource, exact, fenced)`)

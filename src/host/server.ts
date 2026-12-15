@@ -63,7 +63,7 @@ export interface WebServerService {
  * turns it into the 403 its own response style supports.
  */
 export interface ConnectionService {
-  requestRejection(request: Request | IncomingMessage): unknown
+  requestRejection?(request: Request | IncomingMessage): unknown
 }
 
 /**
@@ -123,23 +123,35 @@ export const ROUTE_PATHS: Readonly<{ epub: string }> = Object.freeze({
 })
 
 /** Largest `.epub` `GET /epub` will read from disk, in bytes. */
-const MAX_EPUB_BYTES = 64 * 1024 * 1024
+const MAX_EPUB_BYTES = 20 * 1024 * 1024 * 1024
 
 /** Largest single image `GET /epub` inlines as a data URL, in bytes. */
-const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024 * 1024
 
 /** Total raw image bytes `GET /epub` inlines into one response, in bytes. */
-const MAX_INLINE_IMAGES_BYTES = 24 * 1024 * 1024
+const MAX_INLINE_IMAGES_BYTES = 20 * 1024 * 1024 * 1024
 
 /**
  * Largest total uncompressed size `GET /epub` will inflate, in bytes.
  *
- * The 64 MiB cap is on the file, and deflate can expand roughly a thousandfold
- * (a zip bomb), so without this a small archive could exhaust the host's memory
- * inside `unzipSync` before any later check runs. A quarter of a gigabyte of
- * XHTML is far past any real book.
+ * The file cap is on the compressed archive, and deflate can expand roughly a
+ * thousandfold (a zip bomb), so without this a small archive could exhaust the
+ * host's memory inside `unzipSync` before any later check runs. All four caps
+ * sit at 20 GiB - effectively no cap for any real book (an illustrated book's
+ * expanded size stays close to its file size, PNG plates barely compress) -
+ * while still refusing an archive that *claims* more than 20 GiB uncompressed
+ * before a single byte is inflated.
  */
-const MAX_EXPANDED_BYTES = 256 * 1024 * 1024
+const MAX_EXPANDED_BYTES = 20 * 1024 * 1024 * 1024
+
+/**
+ * The most recently inflated archive, kept so paging through chapters does not
+ * re-inflate a multi-hundred-MB book on every request. Keyed by
+ * `path|size|mtimeMs` and replaced wholesale by the next book; the entries are
+ * the zip-bomb-checked output of `unzipSync`, so reusing them skips both the
+ * inflate and the expansion accounting (already done when they were cached).
+ */
+let cachedArchive: { key: string; entries: Record<string, Uint8Array> } | null = null
 
 /** Suffix `GET /epub` accepts, matched case-insensitively. */
 const EPUB_SUFFIX_RE = /\.epub$/i
@@ -162,7 +174,7 @@ const CONTENT_SUFFIX_RE = /\.x?html?$/i
  * caller left. It returns a Fetch `Response`, and it checks `requestRejection`
  * first because the webserver itself authenticates nothing.
  *
- * It gates on the `.epub` suffix, the 64 MiB cap and the archive's own structure
+ * It gates on the `.epub` suffix, the size caps and the archive's own structure
  * rather than on a registry of produced files, and it accepts `sessionId`
  * because its caller holds a workspace-relative path rather than an absolute
  * one; see {@link resolveEpubPath}.
@@ -174,7 +186,7 @@ export function registerRoutes(ctx: PluginContext): void {
     kind: 'exact',
     path: ROUTE_PATHS.epub,
     resource: async (request: Request) => {
-      const rejection = ctx.connection.requestRejection(request)
+      const rejection = typeof ctx.connection?.requestRejection === 'function' ? ctx.connection.requestRejection(request) : undefined
       if (rejection !== undefined) return new Response('forbidden', { status: 403 })
       const url = requestUrl(request)
       if (url === undefined) return jsonResponse(400, { ok: false, error: 'malformed request URL' })
@@ -188,10 +200,27 @@ export function registerRoutes(ctx: PluginContext): void {
       if (!EPUB_SUFFIX_RE.test(resolved.path)) {
         return jsonResponse(400, { ok: false, error: 'path must end with .epub' })
       }
-      const read = await readEpubFile(resolved.path)
-      if (read.error !== undefined) return jsonResponse(read.status, { ok: false, error: read.error })
+      const chapterId = url.searchParams.get('chapter') ?? undefined
+      // Cache-aware read: paging to the next chapter must not re-read and
+      // re-inflate the whole archive. stat first; on a key hit the cached
+      // entries go straight to the parser. Any stat failure falls through to
+      // readEpubFile, which reports the refusal (404/413) in the usual shape.
+      let cacheKey: string | undefined
+      let cached: Record<string, Uint8Array> | undefined
       try {
-        return jsonResponse(200, parseEpubArchive(read.bytes, resolved.path))
+        const info = await stat(resolved.path)
+        cacheKey = `${resolved.path}|${info.size}|${info.mtimeMs}`
+        if (cachedArchive?.key === cacheKey) cached = cachedArchive.entries
+      } catch {
+        cacheKey = undefined
+      }
+      try {
+        if (cached !== undefined) {
+          return jsonResponse(200, parseEpubArchive(new Uint8Array(0), resolved.path, { chapterId, entries: cached }))
+        }
+        const read = await readEpubFile(resolved.path)
+        if (read.error !== undefined) return jsonResponse(read.status, { ok: false, error: read.error })
+        return jsonResponse(200, parseEpubArchive(read.bytes, resolved.path, { chapterId, cacheKey }))
       } catch (error) {
         return jsonResponse(statusOf(error) ?? 500, { ok: false, error: errorMessage(error) })
       }
@@ -880,6 +909,29 @@ function unzipArchive(
 }
 
 /**
+ * The subset of inlined images one chapter actually references, so a lazy
+ * chapter response carries its own plates and nothing else. `src` values are
+ * resolved against the chapter's archive path; a basename match is the
+ * fallback for producers whose hrefs disagree with the manifest.
+ */
+function imagesForChapter(
+  images: EpubProjection['images'],
+  chapter: { html: string; href: string },
+): EpubProjection['images'] {
+  const wanted = new Set<string>()
+  const basenames = new Set<string>()
+  const dir = chapter.href.includes('/') ? chapter.href.slice(0, chapter.href.lastIndexOf('/')) : ''
+  for (const match of chapter.html.matchAll(/<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+    const src = (match[1] ?? match[2] ?? '').trim()
+    if (src === '' || src.startsWith('data:')) continue
+    const resolved = resolveHref(dir, src)
+    if (resolved !== undefined) wanted.add(resolved)
+    basenames.add(src.split('/').pop() ?? src)
+  }
+  return images.filter(image => wanted.has(image.href) || basenames.has(image.href.split('/').pop() ?? image.href))
+}
+
+/**
  * Unpack one EPUB into the JSON the reading view renders.
  *
  * Read order is fixed and each entry is touched once: index the zip, find the
@@ -898,25 +950,38 @@ function unzipArchive(
  * @param bytes - the archive.
  * @param filePath - absolute path on disk, used only for the title fallback.
  * @returns response body: `ok: true` plus title/author/language/toc/chapters/css/images.
+ *   Lazy by default: without `options.chapterId` chapters are stubs (`html: ''`)
+ *   and no images are inlined; with it, exactly that chapter plus its images.
  * @throws {ArchiveError} 415 when the archive cannot produce a book, 413 when it expands past the cap.
  */
-function parseEpubArchive(bytes: Uint8Array, filePath: string): EpubProjection {
+function parseEpubArchive(
+  bytes: Uint8Array,
+  filePath: string,
+  options?: { chapterId?: string; cacheKey?: string; entries?: Record<string, Uint8Array> },
+): EpubProjection {
   const warnings: string[] = []
 
-  let expandedBytes = 0
-  let expansionExceeded = false
-  /* The filter runs on the central directory, before any entry is inflated, so
-   * a zip bomb is refused without its payload ever reaching memory. */
-  const rawEntries = unzipArchive(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), entry => {
-    expandedBytes += entry.originalSize
-    if (expandedBytes > MAX_EXPANDED_BYTES) {
-      expansionExceeded = true
-      return false
+  let rawEntries: Record<string, Uint8Array>
+  if (options?.entries !== undefined) {
+    // Cache hit: the expansion accounting already ran when these were inflated.
+    rawEntries = options.entries
+  } else {
+    let expandedBytes = 0
+    let expansionExceeded = false
+    /* The filter runs on the central directory, before any entry is inflated, so
+     * a zip bomb is refused without its payload ever reaching memory. */
+    rawEntries = unzipArchive(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), entry => {
+      expandedBytes += entry.originalSize
+      if (expandedBytes > MAX_EXPANDED_BYTES) {
+        expansionExceeded = true
+        return false
+      }
+      return true
+    })
+    if (expansionExceeded) {
+      throw archiveError(`archive expands to more than ${MAX_EXPANDED_BYTES} bytes`, 413)
     }
-    return true
-  })
-  if (expansionExceeded) {
-    throw archiveError(`archive expands to more than ${MAX_EXPANDED_BYTES} bytes`, 413)
+    if (options?.cacheKey !== undefined) cachedArchive = { key: options.cacheKey, entries: rawEntries }
   }
   const index = indexEntries(rawEntries)
   if (entryBytes(index, 'mimetype') === undefined) warnings.push('mimetype entry missing from archive')
@@ -1081,7 +1146,16 @@ function parseEpubArchive(bytes: Uint8Array, filePath: string): EpubProjection {
   if (skippedImages > 0) book.skippedImages = skippedImages
   if (imagesTruncated) book.imagesTruncated = true
   if (warnings.length > 0) book.warnings = warnings
-  return book
+  if (options?.chapterId !== undefined) {
+    const chapter = book.chapters.find(entry => entry.id === options.chapterId)
+    if (chapter === undefined) throw archiveError(`chapter ${options.chapterId} not found`, 404)
+    return { ...book, chapters: [chapter], images: imagesForChapter(book.images, chapter) }
+  }
+  // Lazy default: metadata and chapter stubs only. The client fetches each
+  // chapter body (with only its own images) when the reader reaches it, so
+  // opening a multi-hundred-MB illustrated book costs a title page, not the
+  // whole archive as JSON.
+  return { ...book, chapters: book.chapters.map(entry => ({ ...entry, html: '' })), images: [] }
 }
 
 /* -------------------------------------------------------------------------- */

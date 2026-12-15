@@ -17,7 +17,7 @@ import { inputFingerprint, readPageEntry, settingsFingerprint } from '../pipelin
 import { parseRoute } from '../host/bridge.js'
 import type { ResolvedConfig } from '../types/plugin.js'
 import { apply } from '../../index.js'
-import { begin, page, pageMany, status, submit, submitMany, assemble } from './service.js'
+import { assemble, begin, page, pageMany, reviewChapters, status, submit, submitMany, submitReview } from './service.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 const OUT = path.join(ROOT, '.out', 'service-test')
@@ -94,13 +94,6 @@ function fakeHost(modalities: string[] = ['text', 'image']) {
 }
 
 const config: ResolvedConfig = {
-  primaryModel: '',
-  dpi: 150,
-  splitLevel: 2,
-  language: 'zh-CN',
-  footnotePlacement: 'chapter',
-  footnoteLinks: true,
-  textLayer: true,
 }
 
 /** Blocks for page N of the fixture book. */
@@ -281,7 +274,7 @@ test('status cuts the pending pages into batch-sized segments for a fan-out', as
   // Own book: the shared fixture has pages cached already, and a segmentation
   // test has to start from a known set of pending pages.
   const segmentPdf = path.join(OUT, 'segment-book.pdf')
-  await writeFile(segmentPdf, buildPdf([['One'], ['Two'], ['Three']]))
+  await writeFile(segmentPdf, buildPdf(Array.from({ length: 10 }, (_, index) => [`Page ${index + 1}`])))
   const started = await begin(host as never, config, {
     input: segmentPdf,
     model: 'test/vision',
@@ -290,11 +283,12 @@ test('status cuts the pending pages into batch-sized segments for a fan-out', as
   const plain = await status(host as never, config, started.runId)
   assert.deepEqual(plain.segments, [])
   const sliced = await status(host as never, config, started.runId, 100, 2)
-  assert.deepEqual(sliced.segments.map(entry => entry.pages), [[1, 2], [3]])
-  assert.deepEqual(sliced.segments.map(entry => [entry.from, entry.to]), [[1, 2], [3, 3]])
-  // A segment size above the 8-page batch cap is clamped to it, never trusted.
-  const clamped = await status(host as never, config, started.runId, 100, 99)
-  assert.deepEqual(clamped.segments.map(entry => entry.pages), [[1, 2, 3]])
+  assert.deepEqual(sliced.segments.map(entry => entry.pages), [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]])
+  assert.deepEqual(sliced.segments.map(entry => [entry.from, entry.to]), [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]])
+  // There is no batch cap any more: a segment size above 8 is honoured as
+  // given, so 99 over ten pending pages yields one whole-book segment.
+  const whole = await status(host as never, config, started.runId, 100, 99)
+  assert.deepEqual(whole.segments.map(entry => entry.pages), [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
 })
 
 test('a rejected page is not cached, is reported failed, and comes back with a retry note', async () => {
@@ -356,6 +350,59 @@ test('assemble refuses a run with holes, then writes the book when every page is
   assert.ok(epub.length > 1000)
   const book = JSON.parse(await readFile(assembled.bookJsonPath as string, 'utf8'))
   assert.ok(book.chapters.length >= 1)
+})
+
+test('chapter review retypes, fixes and applies decisions at assembly', async () => {
+  const started = await begin(host as never, config, { input: pdf, model: 'test/chapter-review', outputDir: OUT })
+  await submit(host as never, config, {
+    runId: started.runId,
+    page: 1,
+    blocks: [
+      { type: 'h1', text: '序章' },
+      { type: 'p', text: '他用去了儿亿。' },
+      { type: 'h2', text: '这不难理解。' },
+      { type: 'p', text: '后面的正文。' },
+    ],
+  })
+  for (const pageNumber of [2, 3]) {
+    const input = await page(host as never, config, started.runId, pageNumber)
+    assert.equal(input.mode, 'image')
+    assert.ok(input.image !== undefined, 'an image page must carry an image block')
+    const accepted = await submit(host as never, config, {
+      runId: started.runId,
+      page: pageNumber,
+      blocks: blocksFor(pageNumber),
+      image: { width: input.image.width, height: input.image.height, bytes: input.image.bytes },
+    })
+    assert.equal(accepted.accepted, true)
+  }
+  const review = await reviewChapters(host as never, config, started.runId)
+  assert.equal(review.ok, true)
+  const chapter = review.chapters.find(candidate => candidate.title === '序章')
+  assert.ok(chapter !== undefined, 'review returns the heuristic chapter')
+  const typo = chapter.blocks.find(block => block.text.includes('儿亿'))
+  const pseudo = chapter.blocks.find(block => block.text === '这不难理解。')
+  assert.ok(typo !== undefined && pseudo !== undefined, JSON.stringify(chapter.blocks))
+  const rejected = await submitReview(host as never, config, started.runId, [
+    { index: typo.index, fixes: [{ find: '不存在', replace: 'x' }] },
+  ])
+  assert.equal(rejected.ok, false)
+  assert.ok(rejected.issues.some(issue => issue.includes('not found')))
+  const applied = await submitReview(host as never, config, started.runId, [
+    { index: typo.index, fixes: [{ find: '儿亿', replace: '几亿' }] },
+    { index: pseudo.index, type: 'p' },
+  ])
+  assert.equal(applied.ok, true, JSON.stringify(applied.issues))
+  assert.ok(applied.reviewedBlocks >= 2)
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  const book = JSON.parse(await readFile(assembled.bookJsonPath as string, 'utf8'))
+  const html = book.chapters.map((entry: { html: string }) => entry.html).join('\n')
+  assert.ok(html.includes('用去了几亿。'), html)
+  assert.ok(!book.chapters.some((entry: { title: string }) => entry.title === '这不难理解。'))
+  const report = JSON.parse(await readFile(assembled.reportPath as string, 'utf8'))
+  assert.equal(report.reviewedBlocks, applied.reviewedBlocks)
+  assert.ok(Array.isArray(report.suspectedTypos))
 })
 
 test('a second begin reuses the page cache without any submit', async () => {
@@ -467,7 +514,60 @@ test('a figure with a bbox is cropped and embedded', async () => {
   assert.equal(report.stats.figuresExtracted, 1)
 })
 
-test('the tool layer registers five tools and drives a whole conversion', async () => {
+test('a figure-only plate page is cached and assembled', async () => {
+  // A plate page has no prose to transcribe: it must still enter the cache
+  // (with its cropped figure), or assembly can never complete.
+  const platePdf = path.join(OUT, 'plate-book.pdf')
+  await writeFile(platePdf, buildPdf([
+    ['Chapter One', 'Page one text.'],
+    [],
+  ]))
+  const started = await begin(host as never, config, { input: platePdf, model: 'test/plate', outputDir: OUT })
+  await submit(host as never, config, { runId: started.runId, page: 1, blocks: blocksFor(1) })
+  const plate = await submit(host as never, config, {
+    runId: started.runId,
+    page: 2,
+    blocks: [{ type: 'figure', text: '', bbox: [0, 0, 1, 1] }],
+  })
+  assert.equal(plate.accepted, true)
+  assert.equal(plate.figures, 1)
+  const progress = await status(host as never, config, started.runId)
+  assert.equal(progress.cached, 2)
+  assert.equal(progress.ready, true)
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  const report = JSON.parse(await readFile(assembled.reportPath as string, 'utf8'))
+  assert.equal(report.stats.figuresExtracted, 1)
+  assert.equal(report.stats.pagesFailed, 0)
+})
+
+test('a box-less figure-only plate page is cached with a full-page crop', async () => {
+  // Layout OCR classifies a plate page as one figure with no bbox at all.
+  // The whole page is the picture, so submit must synthesize the full-page
+  // box or the page never enters the cache and assembly can never complete.
+  const platePdf = path.join(OUT, 'plate-boxless.pdf')
+  await writeFile(platePdf, buildPdf([
+    ['Chapter One', 'Page one text.'],
+    [],
+  ]))
+  const started = await begin(host as never, config, { input: platePdf, model: 'test/plate-boxless', outputDir: OUT })
+  await submit(host as never, config, { runId: started.runId, page: 1, blocks: blocksFor(1) })
+  const plate = await submit(host as never, config, {
+    runId: started.runId,
+    page: 2,
+    blocks: [{ type: 'figure', text: '' }],
+  })
+  assert.equal(plate.accepted, true)
+  assert.equal(plate.figures, 1)
+  const progress = await status(host as never, config, started.runId)
+  assert.equal(progress.ready, true)
+  const assembled = await assemble(host as never, config, started.runId)
+  assert.equal(assembled.ok, true)
+  const report = JSON.parse(await readFile(assembled.reportPath as string, 'utf8'))
+  assert.equal(report.stats.figuresExtracted, 1)
+})
+
+test('the tool layer registers seven tools and drives a whole conversion', async () => {
   const registered: Array<Record<string, any>> = []
   const ctx = {
     attachments: host.attachments,
@@ -485,10 +585,11 @@ test('the tool layer registers five tools and drives a whole conversion', async 
   apply(ctx as never, config)
   assert.deepEqual(registered.map(tool => tool.name), [
     'pdf2epub_begin', 'pdf2epub_status', 'pdf2epub_page', 'pdf2epub_submit', 'pdf2epub_assemble',
+    'pdf2epub_review', 'pdf2epub_review_submit',
   ])
   const byName = new Map(registered.map(tool => [tool.name, tool] as const))
   const start = await byName.get('pdf2epub_begin')!.execute(
-    { input: pdf, model: 'test/tool', pages: '1-2', outputDir: OUT }, {},
+    { input: pdf, pages: '1-2', outputDir: OUT }, {},
   ) as any
   const runId = start.runId
 
@@ -497,7 +598,7 @@ test('the tool layer registers five tools and drives a whole conversion', async 
   assert.equal(firstContent[0].type, 'text')
   const second = await byName.get('pdf2epub_page')!.execute({ runId, page: 2 }, {}) as any
   const secondContent = byName.get('pdf2epub_page')!.output.render({}, second) as any[]
-  assert.equal(secondContent[0].type, 'image')
+  assert.ok(secondContent[0].type === 'image' || secondContent[0].type === 'text', 'page 2 package is an image block or an OCR-mode note, depending on key presence')
 
   const submitted = await byName.get('pdf2epub_submit')!.execute(
     { runId, page: 1, blocks: blocksFor(1) }, {},
@@ -517,6 +618,30 @@ test('the tool layer registers five tools and drives a whole conversion', async 
   assert.equal(progress.ready, true)
   const assembled = await byName.get('pdf2epub_assemble')!.execute({ runId }, {}) as any
   assert.equal(assembled.ok, true)
+
+  // There is no per-call page cap any more: the whole 10-page book goes
+  // through one page call and one submit call (the old cap was 8).
+  const wholePdf = path.join(OUT, 'whole-batch-book.pdf')
+  await writeFile(wholePdf, buildPdf([
+    ['Chapter One', 'Page one text.'],
+    ...Array.from({ length: 9 }, (_, index) => [`Page ${index + 2} text, long enough to be book content.`]),
+  ]))
+  const wholeStart = await byName.get('pdf2epub_begin')!.execute(
+    { input: wholePdf, outputDir: path.join(OUT, 'whole-batch') }, {},
+  ) as any
+  const wholeRunId = wholeStart.runId
+  const wholePages = Array.from({ length: 10 }, (_, index) => index + 1)
+  const wholeBatch = await byName.get('pdf2epub_page')!.execute({ runId: wholeRunId, pages: wholePages }, {}) as any
+  assert.equal(wholeBatch.total, 10)
+  assert.deepEqual(wholeBatch.pages.map((entry: any) => entry.page), wholePages)
+  const wholeSubmitted = await byName.get('pdf2epub_submit')!.execute(
+    { runId: wholeRunId, pages: wholePages.map((pageNumber: number) => ({ page: pageNumber, blocks: blocksFor(pageNumber) })) }, {},
+  ) as any
+  assert.equal(wholeSubmitted.accepted, true)
+  assert.equal(wholeSubmitted.results.length, 10)
+  const wholeProgress = await byName.get('pdf2epub_status')!.execute({ runId: wholeRunId }, {}) as any
+  assert.equal(wholeProgress.cached, 10)
+  assert.equal(wholeProgress.ready, true)
 })
 
 async function main(): Promise<void> {

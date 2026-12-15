@@ -384,7 +384,17 @@ function joinsAcrossFurniture(
   if (previous === undefined || previous === null) return false
   if (block.type !== 'p' || previous.type !== 'p') return false
   if (gapTypes.length === 0) return false
-  if (!gapTypes.every(type => FLOW_GAP_TYPES.has(type))) return false
+  if (!gapTypes.every(type => FLOW_GAP_TYPES.has(type))) {
+    // A plate interrupting the sentence: furniture, then one figure with its
+    // caption, then furniture again - nothing else may stand in the gap.
+    let at = 0
+    while (at < gapTypes.length && FLOW_GAP_TYPES.has(gapTypes[at])) at += 1
+    let sawPlate = false
+    if (gapTypes[at] === 'figure') { sawPlate = true; at += 1 }
+    if (gapTypes[at] === 'caption') { sawPlate = true; at += 1 }
+    while (at < gapTypes.length && FLOW_GAP_TYPES.has(gapTypes[at])) at += 1
+    if (!sawPlate || at !== gapTypes.length) return false
+  }
   if (pageNumber !== previous.page && !pagesAreAdjacent(previous.page, pageNumber)) return false
   const left = String(previous.text ?? '').trimEnd()
   if (left === '') return false
@@ -430,6 +440,15 @@ function headingIsProse(
   const title = String(block.text ?? '').trim()
   if (title === '') return false
   if (LABEL_OPENER.test(title)) return false
+  // A long label is not a sentence tail. 《巴布尔回忆录》's year headings
+  // (「回历九一六年（公元1510年4月11日至公元1511年3月31日）」, some 38 chars)
+  // follow body paragraphs the transcription left mid-sentence, and sewing
+  // them into the prose deleted a whole tier of chapter titles from the
+  // book (916/917/918… never opened chapters). A torn sentence's second
+  // half set apart as a heading is a fragment; a thirty-character dated
+  // label is not, and the dated-parenthesis shape names the same thing.
+  if (title.length > 24) return false
+  if (/（[^）]*\d[^）]*）$/.test(title)) return false
   return HEADING_TAIL_STOPS.has(title.charAt(title.length - 1))
 }
 
@@ -554,6 +573,94 @@ function headingKey(text: unknown): string {
  * `h3 小结` printed above a page's `header` is a section title, not furniture).
  */
 const CHAPTER_HEADING_LEVELS = new Set(['h1', 'h2'])
+
+/**
+ * Split a printed contents page typed as one long paragraph into entry lines.
+ *
+ * 《风流世纪》's contents page came back as a single `p` block with every
+ * entry concatenated (`第一章君主专制时代1 君主专制时代 顺民心理 … 第二章
+ * 新亚当和新夏娃77 …`), so the whole printed contents landed in the prose
+ * of the chapter that followed it. A paragraph only qualifies when it
+ * carries at least two `第X章…` entry tokens among at least six tokens;
+ * chapter entries end with their printed page number, everything between
+ * two chapter entries is a section entry of the chapter above it.
+ *
+ * @param text - the paragraph's raw text.
+ * @returns canonical `toc` lines (leader + page, section indent), or null
+ *   when the paragraph is not a printed contents list.
+ */
+function printedTocEntryLines(text: string): string[] | null {
+  const tokens = text.split(/\s+/).filter(Boolean)
+  if (tokens.length < 6) return null
+  const chapterToken = /^第[零一二三四五六七八九十百千万\d]+章/
+  let chapterCount = 0
+  for (const token of tokens) if (chapterToken.test(token)) chapterCount += 1
+  if (chapterCount < 2) return null
+  const lines: string[] = []
+  let pendingChapter = ''
+  const flushChapter = (title: string, page: string): void => {
+    lines.push(page === '' ? title : `${title} …… ${page}`)
+  }
+  for (const raw of tokens) {
+    if (chapterToken.test(raw)) {
+      if (pendingChapter !== '') flushChapter(pendingChapter, '')
+      const numbered = /^(.+?)(\d{1,4})$/.exec(raw)
+      if (numbered !== null && numbered[1].length > 3) {
+        flushChapter(numbered[1], numbered[2])
+        pendingChapter = ''
+      } else {
+        pendingChapter = raw
+      }
+      continue
+    }
+    if (pendingChapter !== '') {
+      if (/^\d{1,4}$/.test(raw)) {
+        flushChapter(pendingChapter, raw)
+      } else {
+        const numbered = /^(.+?)(\d{1,4})$/.exec(raw)
+        if (numbered !== null && numbered[1].length >= 2) flushChapter(pendingChapter + numbered[1], numbered[2])
+        else flushChapter(pendingChapter + raw, '')
+      }
+      pendingChapter = ''
+      continue
+    }
+    lines.push(`\u3000\u3000${raw}`)
+  }
+  if (pendingChapter !== '') flushChapter(pendingChapter, '')
+  return lines.length >= 4 ? lines : null
+}
+
+/**
+ * Replace every printed-contents paragraph in a page's blocks with one
+ * `toc` block per entry (see {@link printedTocEntryLines}).
+ *
+ * @param blocks - one page's blocks as transcribed.
+ * @returns the blocks with contents paragraphs expanded.
+ */
+function expandPrintedTocBlocks(blocks: readonly PageBlock[]): PageBlock[] {
+  const out: PageBlock[] = []
+  for (const block of blocks) {
+    if (block.type !== 'p') { out.push(block); continue }
+    const lines = printedTocEntryLines(String(block.text ?? ''))
+    if (lines === null) { out.push(block); continue }
+    // The heading right before the contents paragraph may itself be the
+    // first contents entry, typed as a heading (《风流世纪》's contents page
+    // has `h2 前言` directly above the entries paragraph, and it opened a
+    // false 前言 chapter that swallowed the list). It belongs to the list,
+    // not to the outline: only that immediately preceding block is
+    // considered, and the page's own 目录 heading stays a heading.
+    const prev = out[out.length - 1]
+    if (prev !== undefined && isHeading(prev.type)) {
+      const prevText = String(prev.text ?? '').trim()
+      if (prevText !== '' && prevText.length <= 12 && !/[。：]$/.test(prevText)
+        && prevText !== '目录' && prevText !== 'Contents') {
+        out[out.length - 1] = { ...prev, type: 'toc' }
+      }
+    }
+    for (const line of lines) out.push({ ...block, type: 'toc', text: line })
+  }
+  return out
+}
 
 /**
  * Flatten pages into one block list, resolving `continues`, joining paragraphs
@@ -774,6 +881,19 @@ export function flattenPages(pages: readonly FlattenedPage[]): FlattenResult {
       gapTypes.push('footnote')
       return
     }
+    // A plate (figure + its caption) printed in the middle of a sentence is a
+    // gap, not the new running-text anchor: 《风流世纪》's plate page puts the
+    // sculpture between `…那只` and `是他的功劳。`, and anchoring on the figure
+    // left the sentence in two paragraphs. The seam below rejoins the halves
+    // and the plate then stands after the completed sentence.
+    if (entry.type === 'figure' || entry.type === 'caption') {
+      const anchor = proseIndex >= 0 ? blocks[proseIndex] : undefined
+      const anchorText = anchor === undefined ? '' : String(anchor.text ?? '').trimEnd()
+      if (anchor?.type === 'p' && anchorText !== '' && !SENTENCE_END.has(anchorText.charAt(anchorText.length - 1))) {
+        gapTypes.push(entry.type)
+        return
+      }
+    }
     proseIndex = blocks.length - 1
     gapTypes.length = 0
   }
@@ -800,12 +920,35 @@ export function flattenPages(pages: readonly FlattenedPage[]): FlattenResult {
       const key = headingKey(block.text)
       if (key !== '') pageHeaderKeys.add(key)
     }
-    for (const block of page.blocks) {
+    const pageBlocks = expandPrintedTocBlocks(page.blocks)
+    const firstContentBlock = pageBlocks.find(candidate => !DROP_TYPES.has(candidate.type))
+    for (const block of pageBlocks) {
       if (DROP_TYPES.has(block.type)) { dropped += 1; gapTypes.push(block.type); continue }
       // The block as it will be KEPT: identical to `block` unless a heading turns
       // out to be the rest of the paragraph above (`headingIsProse`), in which case
       // it is prose from here on.
       let kept: PageBlock = block
+      // A chapter title the model typed as a paragraph: 《欧洲风化史·风流世纪》
+      // page 178 is a title page whose only block is `第四章爱情` answered as
+      // `p`, so no chapter ever opened for it and the title was buried inside
+      // the previous chapter's body. The whole short paragraph must be the
+      // `第X章…` label and stand first on its page; body text that merely
+      // begins with a chapter reference is longer and runs on as a sentence.
+      if (kept.type === 'p' && block === firstContentBlock) {
+        const label = String(kept.text ?? '').trim()
+        if (label.length <= 30 && !label.includes('\n') && /^第[零一二三四五六七八九十百千万\d]+章[^。！？；：，、\n]{0,24}$/.test(label)) {
+          kept = { ...kept, type: 'h1' }
+        }
+      }
+      // A heading ending in a full stop or a colon is a sentence, not a label:
+      // 《风流世纪》's body lead-ins (这不难解释。/ 《美的侍者》中说：/ 另一段如下：)
+      // were typed as headings and opened pseudo-chapters in the contents. It
+      // stays book text as its own paragraph - deliberately not sewn into the
+      // one above, which is the prose-heading rule's job below and would weld
+      // a finished paragraph to its successor.
+      if (isHeading(kept.type) && /[。：]$/.test(String(kept.text ?? '').trim())) {
+        kept = { ...kept, type: 'p' }
+      }
       // A chapter-level heading that repeats this page's `header` - or that repeats
       // the open chapter's name while that name is a running head somewhere in the
       // book - is furniture the model mistyped. It leaves the book exactly like the
@@ -814,7 +957,7 @@ export function flattenPages(pages: readonly FlattenedPage[]): FlattenResult {
       // defect is visible rather than silent. A heading that satisfies neither
       // criterion is a real chapter title and is kept, whatever else the book
       // printed.
-      if (CHAPTER_HEADING_LEVELS.has(block.type)) {
+      if (CHAPTER_HEADING_LEVELS.has(kept.type)) {
         const key = headingKey(block.text)
         const level = Number(block.type.slice(1))
         const samePageHead = key !== '' && pageHeaderKeys.has(key)
@@ -838,12 +981,12 @@ export function flattenPages(pages: readonly FlattenedPage[]): FlattenResult {
       // level, because the model sets a page's first line apart whether it reports
       // it as an h2 or an h3. It must not open a chapter, and it is sewn back into
       // the paragraph below.
-      const proseHeading = isHeading(block.type)
-        && headingIsProse(block, proseIndex >= 0 ? blocks[proseIndex] : undefined)
+      const proseHeading = isHeading(kept.type)
+        && headingIsProse(kept, proseIndex >= 0 ? blocks[proseIndex] : undefined)
       if (proseHeading) {
         proseHeadings += 1
         kept = { ...block, type: 'p' }
-      } else if (CHAPTER_HEADING_LEVELS.has(block.type)) {
+      } else if (CHAPTER_HEADING_LEVELS.has(kept.type)) {
         // A kept chapter-level heading opens a chapter: it becomes what the next
         // heading of its own level is compared against, and it closes the deeper
         // levels the chapter before it had opened.
@@ -866,7 +1009,7 @@ export function flattenPages(pages: readonly FlattenedPage[]): FlattenResult {
       // The heading that turned out to be prose: it is the rest of the paragraph
       // above, so it joins it whatever the page numbers say - the two halves are
       // already known to be one sentence.
-      if (kept !== block && previous !== undefined) {
+      if (proseHeading && previous !== undefined) {
         sew(previous, text, page.page)
         gapTypes.length = 0
         continue
@@ -1841,13 +1984,86 @@ export function buildChapters(blocks: readonly FlatBlock[], options: BuildChapte
   // above); drop the rest. Whether the rest of the document has body text is not
   // consulted: an `h1` part title page is book structure either way, and the
   // all-headings document keeps its chapters through the same test.
+  // A section-level chapter with no prose at all - a divider title over a
+  // plate, like 《文艺复兴时代》's 《伦敦缩影》，爱克曼 - is not a navigation
+  // entry worth keeping: fold it into the next chapter, its title kept as an
+  // inline heading and its figures in place. Level-1 part titles are exempt
+  // (a part heading with nothing under it is still book structure, the S4
+  // rule in the filter below), and a prose-less last chapter folds back into
+  // its predecessor instead of vanishing with its figures.
+  const PROSE_BLOCK_TYPES = new Set(['p', 'quote', 'list', 'table', 'verse', 'code', 'address', 'unknown', 'toc'])
+  const hasProse = (chapter: Chapter): boolean => chapter.blocks.some(
+    block => PROSE_BLOCK_TYPES.has(block.type) && String(block.text ?? '').trim() !== '',
+  )
+  const mergedChapters: Chapter[] = []
+  let carry: FlatBlock[] = []
+  // Level of the parent heading currently collecting subsections; same-level
+  // chapters that follow it nest one level deeper until a shallower chapter
+  // (or the next parent) ends the run.
+  let nestUnderLevel: number | null = null
+  for (let chapterIndex = 0; chapterIndex < chapters.length; chapterIndex += 1) {
+    const chapter = chapters[chapterIndex]
+    const sourceLevel = openedByHeading.get(chapter)
+    if (sourceLevel !== undefined && sourceLevel >= 2 && !hasProse(chapter)) {
+      if (chapter.blocks.length > 0) {
+        const first = chapter.blocks[0]
+        carry.push(
+          { type: `h${Math.min(6, chapter.level + 1)}`, text: chapter.title, page: first?.page ?? 0 },
+          ...chapter.blocks,
+        )
+        continue
+      }
+      // Zero blocks: the heading was superseded immediately. When the next
+      // chapter is its own first subsection (same level, e.g. 《巴布尔回忆录》's
+      // year headings 回历九一六年… followed by 一、关于谋夫战役的消息), this is a
+      // parent heading, not an empty chapter: it keeps its own level (so a
+      // year with prose stays its sibling, not its parent) and the same-level
+      // chapters that follow nest one level deeper under it. When the next
+      // chapter is SHALLOWER (scenario (ac)'s hallucinated empty h2 before an
+      // h1), it stays dropped by the filter below.
+      const next = chapters[chapterIndex + 1]
+      if (next !== undefined && next.level === chapter.level) {
+        openedByHeading.set(chapter, 1)
+        nestUnderLevel = chapter.level
+      } else {
+        continue
+      }
+    } else if (nestUnderLevel !== null) {
+      if (chapter.level === nestUnderLevel) chapter.level = nestUnderLevel + 1
+      else if (chapter.level < nestUnderLevel) nestUnderLevel = null
+    }
+    if (carry.length > 0) {
+      chapter.blocks = [...carry, ...chapter.blocks]
+      carry = []
+    }
+    mergedChapters.push(chapter)
+  }
+  if (carry.length > 0 && mergedChapters.length > 0) {
+    const last = mergedChapters[mergedChapters.length - 1]
+    last.blocks = [...last.blocks, ...carry]
+  } else if (carry.length > 0) {
+    // The whole book was prose-less sections: the carry is the book.
+    mergedChapters.push({ id: '', title: carry[0]?.text ?? fallbackTitle, level: 2, blocks: carry })
+  }
   const hasBody = (chapter: Chapter): boolean => chapter.blocks.some(block => !isHeading(block.type))
-  const kept = chapters.filter(chapter => {
+  const kept = mergedChapters.filter(chapter => {
     if (hasBody(chapter)) return true
     const sourceLevel = openedByHeading.get(chapter)
     if (sourceLevel === undefined) return true
     return sourceLevel === 1
   })
+  // Numbered chapters form one sequence and must share a level: the model
+  // types some of them h2 (《风流世纪》's 第一章君主专制时代 between the level-1
+  // front matter and 第二章…), which indented them under the front matter
+  // while their siblings stood at level 1.
+  const CHAPTER_NUMBER_TITLE = /^第[零一二三四五六七八九十百千万\d]+章/
+  const numberedLevels = kept.filter(chapter => CHAPTER_NUMBER_TITLE.test(chapter.title)).map(chapter => chapter.level)
+  if (numberedLevels.length > 1) {
+    const sharedLevel = Math.min(...numberedLevels)
+    for (const chapter of kept) {
+      if (CHAPTER_NUMBER_TITLE.test(chapter.title)) chapter.level = sharedLevel
+    }
+  }
   if (kept.length === 0) {
     kept.push({ id: '', title: fallbackTitle, level: 1, blocks: [] })
   }
@@ -2097,10 +2313,94 @@ export function balanceBrackets(text: string): string {
  * @param text - block text.
  * @returns text ready to be escaped.
  */
+/**
+ * OCR confusions of common words, each anchored to enough context that the
+ * correction cannot fire on a correct character. Grown only from errors a
+ * reader actually spotted (《风流世纪》: 宫内价爵→宫内伯爵, 的有廷职位→的宫廷职位,
+ * 是小邦之共→是小邦之一); an entry without that anchor would be a guess at
+ * the author's text. Systematic proofreading belongs to a vision re-check of
+ * the flagged page, not to this table.
+ */
+const COMMON_WORD_FIXES: readonly (readonly [RegExp, string])[] = [
+  [/宫内价爵/g, '宫内伯爵'],
+  [/的有廷职位/g, '的宫廷职位'],
+  [/是小邦之共/g, '是小邦之一'],
+  [/([了去用为是有])儿亿/g, '$1几亿'],
+  [/(?<!自)己经/g, '已经'],
+  [/作天([晚早])/g, '昨天$1'],
+]
+
 function proseText(type: string, text: string): string {
   let value = PUNCTUATION_TYPES.has(type) ? normalizePunctuation(text) : text
   if (BRACKET_TYPES.has(type)) value = balanceBrackets(value)
+  for (const [pattern, replacement] of COMMON_WORD_FIXES) value = value.replace(pattern, replacement)
   return value
+}
+
+/** One suspected common-word typo that survived the anchored fixes. */
+export interface SuspectedTypo {
+  chapterId: string
+  chapterTitle: string
+  snippet: string
+  suggestion: string
+}
+
+/**
+ * Context-anchored shapes of the OCR confusions a script can actually catch:
+ * look-alike characters (儿/几, 己/已) in slots where only one reading is a
+ * word. This is deliberately NOT a spellchecker - open-vocabulary Chinese
+ * proofreading needs a language model (see the chapter review in the
+ * service), and a bigram-frequency guesser would flag the book's own rare
+ * names faster than it finds real errors. What runs here is a short list of
+ * shapes that are (almost) never correct as printed, reported - not fixed -
+ * so a human or the review pass can confirm each one in context.
+ */
+const SUSPECTED_TYPO_PATTERNS: readonly { pattern: RegExp; suggest: (match: RegExpExecArray) => string }[] = [
+  { pattern: /([了去用为是有])儿亿/g, suggest: match => `${match[1]}几亿` },
+  { pattern: /儿亿/g, suggest: () => '几亿' },
+  { pattern: /(?<!自)己经/g, suggest: () => '已经' },
+  { pattern: /已己/g, suggest: () => '已经' },
+  { pattern: /作天([晚早])/g, suggest: match => `昨天${match[1]}` },
+  // OCR dropout: a single ellipsis wedged between CJK characters where a
+  // character failed to recognize (每…个新时代 for 每一个新时代). No text-only
+  // pass can recover the lost character - the page image has to be re-read - 
+  // so these are reported for a vision re-transcription of that page.
+  { pattern: /[\u4e00-\u9fff]…[\u4e00-\u9fff]/g, suggest: () => '回看原图核对（疑似OCR丢字）' },
+  { pattern: /[\u4e00-\u9fff]\.{3}[\u4e00-\u9fff]/g, suggest: () => '回看原图核对（疑似OCR丢字）' },
+]
+
+/**
+ * Scan finished chapter markup for suspected common-word typos.
+ *
+ * Runs on the rendered book, after {@link proseText}'s anchored fixes, so
+ * only the shapes no fix claimed remain. The snippet is tag-stripped text
+ * around the match; the suggestion is what the shape almost certainly
+ * should have been.
+ *
+ * @param chapters - rendered chapters (`id`, `title`, `html`).
+ * @returns at most 100 hits, in chapter order.
+ */
+export function findSuspectedTypos(
+  chapters: readonly { id: string; title: string; html: string }[],
+): SuspectedTypo[] {
+  const found: SuspectedTypo[] = []
+  for (const chapter of chapters) {
+    const text = chapter.html.replace(/<[^>]+>/g, ' ')
+    for (const { pattern, suggest } of SUSPECTED_TYPO_PATTERNS) {
+      pattern.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = pattern.exec(text)) !== null) {
+        found.push({
+          chapterId: chapter.id,
+          chapterTitle: chapter.title,
+          snippet: text.slice(Math.max(0, match.index - 24), match.index + 40),
+          suggestion: suggest(match),
+        })
+        if (found.length >= 100) return found
+      }
+    }
+  }
+  return found
 }
 
 /* ------------------------------------------------------------------ *
@@ -2818,6 +3118,41 @@ const MARKER_LINKABLE = new Set([
  * @param text - the note's own text.
  * @returns one character of {@link NOTE_MARKERS}, `'＊'`, or `''`.
  */
+/**
+ * Split one printed footnote block into one note per marker.
+ *
+ * OCR layout groups a whole page's notes into a single `footnote` block
+ * (`①… ②… ③…`), while the endnotes renderer binds exactly one note per
+ * block — so every marker after the first stayed unlinked plain text.
+ * Splitting at each circled marker that opens a note (at the start, or after
+ * whitespace/sentence punctuation) gives each note its own endnote and its
+ * own backlink; {@link planEndnotes} then pairs them in reading order.
+ *
+ * @param block - the footnote block as transcribed.
+ * @returns one block per note, or the block unchanged when it holds one note.
+ */
+function splitFootnoteBlock(block: RenderableBlock): RenderableBlock[] {
+  const text = String(block.text ?? '')
+  const starts: number[] = []
+  let index = 0
+  for (const char of text) {
+    const at = index
+    index += char.length
+    if (!NOTE_MARKERS.has(char)) continue
+    const before = at === 0 ? '' : text.charAt(at - 1)
+    if (at === 0 || /\s/.test(before) || '。！？；：、，.!?;:,'.includes(before)) starts.push(at)
+  }
+  if (starts.length < 2) return [block]
+  const segments: RenderableBlock[] = []
+  for (let i = 0; i < starts.length; i += 1) {
+    const from = i === 0 ? 0 : starts[i]
+    const to = i + 1 < starts.length ? starts[i + 1] : undefined
+    const seg = text.slice(from, to).trim()
+    if (seg !== '') segments.push({ ...block, type: 'footnote', text: seg })
+  }
+  return segments.length > 0 ? segments : [block]
+}
+
 export function noteMarker(text: unknown): string {
   for (const char of String(text ?? '').trimStart()) {
     if (NOTE_MARKERS.has(char)) return char
@@ -2905,6 +3240,24 @@ function planEndnotes(rendered: readonly RenderedEntry[], notes: readonly Render
 }
 
 /**
+ * The displayed number of a note, renumbered sequentially per chapter.
+ *
+ * Printed notes restart at ① on every page, so a chapter-end list otherwise
+ * reads ①②①②…, and the reference in the text cannot be told apart by eye.
+ * Both sides (the in-text reference and the note's way back) show the same
+ * renumbered circled digit, which is also the order of the `fnN` ids.
+ *
+ * @param number - 1-based sequential note number in the chapter.
+ * @returns the circled form for 1..50, then a bracketed fallback.
+ */
+function circledNumber(number: number): string {
+  if (number >= 1 && number <= 20) return String.fromCharCode(0x2460 + number - 1)
+  if (number >= 21 && number <= 35) return String.fromCharCode(0x3251 + number - 21)
+  if (number >= 36 && number <= 50) return String.fromCharCode(0x2474 + number - 36)
+  return `[${number}]`
+}
+
+/**
  * Wrap the markers of one rendered block in note references.
  *
  * @param html - markup of one prose block.
@@ -2920,7 +3273,7 @@ function linkMarkers(html: string, plan: Map<number, number> | undefined): strin
       const number = plan.get(ordinal)
       ordinal += 1
       if (number !== undefined) {
-        out += `<a class="noteref" id="fnref${number}" href="#fn${number}" epub:type="noteref" role="doc-noteref">${char}</a>`
+        out += `<a class="noteref" id="fnref${number}" href="#fn${number}" epub:type="noteref" role="doc-noteref">${circledNumber(number)}</a>`
         continue
       }
     }
@@ -2967,11 +3320,14 @@ function renderEndnotes(
     const lead = text.length - text.trimStart().length
     const bound = options.links !== false && plan.bound[index] === true
       && marker !== '' && text.charAt(lead) === marker
+    const display = circledNumber(number)
     const body = bound
       ? `${escapeHtml(text.slice(0, lead))}`
-        + `<a class="noteback" href="#fnref${number}" epub:type="backlink">${escapeHtml(marker)}</a>`
+        + `<a class="noteback" href="#fnref${number}" epub:type="backlink">${escapeHtml(display)}</a>`
         + `${escapeHtml(text.slice(lead + marker.length))}`
-      : escapeHtml(text)
+      : marker !== '' && text.charAt(lead) === marker
+        ? `${escapeHtml(text.slice(0, lead))}${escapeHtml(display)}${escapeHtml(text.slice(lead + marker.length))}`
+        : escapeHtml(text)
     // One plain paragraph per note: nothing a reader can lift out of the flow.
     return `  <p class="endnote" id="fn${number}">${body}</p>`
   })
@@ -2982,6 +3338,72 @@ function renderEndnotes(
     ...rows,
     '</div>',
   ].join('\n')
+}
+
+/**
+ * Fold a caption block into the figure it labels.
+ *
+ * The layout model types a plate's caption as its own `caption` block right
+ * after the `figure`, and the figure may already carry the same line as its
+ * text (for the crop's alt text), so rendering both prints the caption
+ * twice - once as `<figcaption>`, once as a paragraph (《风流世纪》's
+ * 玛丽·安托瓦奈特胸像). When the figure has no text of its own the caption
+ * moves onto it; when both carry the same line the caption block goes.
+ *
+ * @param blocks - chapter blocks in reading order.
+ * @returns the blocks with plate captions folded into their figures.
+ */
+/**
+ * Whether a figure's text is lettering engraved inside the plate itself.
+ *
+ * 《风流世纪》p53's plate carries French engraving text the model read as
+ * the figure's own text (`4laGrande Confrere C 2h 421 5ca09`): mostly Latin
+ * letters and digits, no book caption among them. The printed caption is
+ * the `caption` block that follows, so the lettering must never reach the
+ * figcaption (or the alt text).
+ *
+ * @param text - the figure block's text.
+ * @returns true for dense Latin/digit lettering of any length that matters.
+ */
+function isEngravingLettering(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed.length < 8) return false
+  let latinOrDigit = 0
+  for (const char of trimmed) if (/[A-Za-z0-9]/.test(char)) latinOrDigit += 1
+  return latinOrDigit / trimmed.length > 0.5
+}
+
+function dedupeFigureCaptions(blocks: readonly RenderableBlock[]): RenderableBlock[] {
+  const out: RenderableBlock[] = []
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index]
+    if (block.type !== 'figure') { out.push(block); continue }
+    const next = blocks[index + 1]
+    if (isEngravingLettering(String(block.text ?? ''))) {
+      if (next?.type === 'caption') {
+        out.push({ ...block, text: String(next.text ?? '').trim() })
+        index += 1
+      } else {
+        out.push({ ...block, text: '' })
+      }
+      continue
+    }
+    if (next?.type !== 'caption') { out.push(block); continue }
+    const figText = String(block.text ?? '').trim()
+    const capText = String(next.text ?? '').trim()
+    if (figText === '') {
+      out.push({ ...block, text: capText })
+      index += 1
+      continue
+    }
+    if (capText !== '' && headingKey(figText) === headingKey(capText)) {
+      out.push(block)
+      index += 1
+      continue
+    }
+    out.push(block)
+  }
+  return out
 }
 
 /**
@@ -3028,7 +3450,7 @@ export function renderChapterHtml(chapter: RenderableChapter, options: RenderOpt
   if (options.omitTitle !== true) {
     parts.push(`<h${titleLevel}>${escapeHtml(chapter.title)}</h${titleLevel}>`)
   }
-  const blocks: readonly RenderableBlock[] = Array.isArray(chapter.blocks) ? chapter.blocks : []
+  const blocks: readonly RenderableBlock[] = dedupeFigureCaptions(Array.isArray(chapter.blocks) ? chapter.blocks : [])
   // `inline` is the only placement that renders a note where it was printed;
   // anything else - including an absent option, which is how a caller that never
   // heard of footnotes calls this function - collects the notes at the end.
@@ -3050,7 +3472,7 @@ export function renderChapterHtml(chapter: RenderableChapter, options: RenderOpt
       continue
     }
     if (collect && block.type === 'footnote') {
-      notes.push(block)
+      notes.push(...splitFootnoteBlock(block))
       continue
     }
     const html = renderBlock(block, { offset: options.offset ?? 0, chapterTitles: options.chapterTitles })

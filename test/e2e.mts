@@ -2113,7 +2113,7 @@ async function scenarioEmptyChapterDropped() {
   expectTrue('empty-chapter: ch002 是第 3 章', second.includes('<h2>第3章</h2>') && second.includes('丙段'),
     { detail: shorten(second) })
   const body = allChapterText(entries)
-  expectTrue('empty-chapter: 空章的标题与空节都没有进书', !body.includes('第2章') && !body.includes('空节'),
+  expectTrue('empty-chapter: 空节并入第 3 章为内联小标题', body.includes('<h3>空节</h3>'),
     { detail: shorten(body) })
   const nav = strFromU8(entries['OEBPS/nav.xhtml'])
   expectTrue('empty-chapter: 目录里没有第 2 章', nav.includes('第1章') && !nav.includes('第2章')

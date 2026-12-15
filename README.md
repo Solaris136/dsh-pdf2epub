@@ -73,7 +73,7 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 
 运行时依赖 `mupdf`（渲染与文本层）和 `fflate`（EPUB 打包），随插件安装。
 
-**必须给 `begin` 一个模型路由。** 可以写在配置的 `primaryModel` 里，也可以每次调用传 `model`；留空不阻止插件加载，`begin` 时才报错。路由必须能读图片，`begin` 会向宿主确认 `inputModalities`，明确不支持的直接拒绝。
+**所有运行都是纯 OCR 路线**：`begin` 没有 `model` 参数，扫描件页文本经 `ocr-source.py --layout` 产出（无 OCR Key 时回页图由主会话转录），文本层页按规则直接转写。
 
 ## 配置项
 
@@ -81,14 +81,13 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 
 | 键 | 类型 | 默认 | 范围 | 说明 |
 | --- | --- | --- | --- | --- |
-| `primaryModel` | string | 空 | — | `begin` 的默认转录模型，`provider/model`，须支持图片输入 |
 | `dpi` | integer | `150` | 72–300 | 页图渲染 DPI；有效值上限 150（平台把 A4 页缩到约 1092×1540），超出部分只记 `requestedDpi` |
 | `splitLevel` | integer | `2` | 1–6 | 装配时从哪级标题开始新章节 |
 | `footnotePlacement` | chapter / inline | `chapter` | — | 页脚注的去处：`chapter` 收进本章末尾的「注释」小节，正文标记与注文双向链接；`inline` 保留原位置，就地渲染成 `<aside>` |
 | `footnoteLinks` | boolean | `true` | — | 仅 `chapter` 生效：正文标记 ↔ 注文序号互链 |
 | `textLayer` | boolean | `true` | — | PDF 自带可信文本层时，从文本转写而不是渲染并上传页图（见「文本层快路径」） |
 | `language` | string | `zh-CN` | — | 写入 EPUB 的语言标记；也是注释小节标题的语言 |
-| `ocrApiKey` | string | 空 | — | 扫描件的 PaddleOCR API Key（免费）：[OCR 模型 API 申请页](https://aistudio.baidu.com/paddleocr) 开通后填到插件页这一项。只存本机，留空则扫描件仍走视觉模型 |
+| `ocrApiKey` | string | 空 | — | 扫描件的 PaddleOCR API Key（免费）：[OCR 模型 API 申请页](https://aistudio.baidu.com/paddleocr) 开通后填到插件页这一项。只存本机，留空则扫描件回页图由主会话转录 |
 | `outputDir` | string | 空（PDF 所在目录） | — | 产物根目录，不存在会自动创建 |
 
 `ocrApiKey` 在插件页填：设置 → 插件 → **dsh-pdf2epub**，页面中间就是这一栏（下面那条「OCR 模型 API 申请」就是申请入口）。保存后立即生效——Key 写进 `~/.dsh-pdf2epub/ocr-credentials.json`（0600）供 `ocr-source.py` 读取，工具输出里只有 `ready`，永远没有 Key。
@@ -99,27 +98,28 @@ npm 上的 `0.0.0` 是最早的空占位包，没有代码；`latest` 从 `0.0.1
 2. 在 [OCR 模型 API 申请页](https://aistudio.baidu.com/paddleocr) 开通服务，再到 [Access Token 页面](https://aistudio.baidu.com/account/accessToken) 创建一个访问令牌。
 3. 回到上面的插件页，把它粘进 **API Key**，点保存。
 
-额度、限流与错误码见[配额说明](https://ai.baidu.com/ai-doc/AISTUDIO/Xmjclapam)。填好之后 `pdf2epub_begin` 返回的 `ocr.ready` 为 `true`，扫描页会先被识别成「按阅读顺序排好的文字行」，模型只做结构化，不再逐页看图。
+额度、限流与错误码见[配额说明](https://ai.baidu.com/ai-doc/AISTUDIO/Xmjclapam)。填好之后 `pdf2epub_begin` 返回的 `ocr.ready` 为 `true`，扫描页由版面解析通道一次识别成结构化块，不再逐页看图。
 
 `reviewModels`、`maxTokens`、`concurrency` 已删除：复核模型由主会话派子代理时指定，并发数就是它自己派多少个子代理。
 
 ## 使用入口
 
-**五个 `pdf2epub_*` 工具，没有同步出书的单次调用，也没有侧边栏面板。** 完整的调度流程写在 [`skills/pdf2epub/SKILL.md`](skills/pdf2epub/SKILL.md)，配套 `report-summary.mjs` 读报告。
+**七个 `pdf2epub_*` 工具，没有同步出书的单次调用，也没有侧边栏面板。** 完整的调度流程写在 [`skills/pdf2epub/SKILL.md`](skills/pdf2epub/SKILL.md)，配套 `report-summary.mjs` 读报告。
 
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |
-| `pdf2epub_begin` | `input`、`model`（可省）、`pages`、`excludePages`、`dpi`、`title` / `author` / `publisher` / `language`、`splitLevel`、`footnotePlacement`、`footnoteLinks`、`textLayer`、`cover`、`outputDir` | 建 run，返回 `runId`、页数、待转页数、两段系统提示、书眉提示 |
+| `pdf2epub_begin` | `input`、`pages`、`excludePages`、`dpi`、`title` / `author` / `publisher` / `language`、`splitLevel`、`footnotePlacement`、`footnoteLinks`、`textLayer`、`cover`、`outputDir` | 建 run，返回 `runId`、页数、待转页数、两段系统提示、书眉提示 |
 | `pdf2epub_status` | `runId`、`limit` | 报 cached / pending / failed / degraded / `nextPages` / `ready` |
 | `pdf2epub_page` | `runId`、`page` | 返回一页的输入：缓存记录、文本层 prompt、页图 + prompt，或纯 OCR 运行下规则转写的 blocks 文件 |
 | `pdf2epub_submit` | `runId`、`page`、`blocks` 或 `blocksPath`、`notes`、`reviews`、`image` | 跑哨兵、裁图、写缓存；被拒页返回 `retryNote` |
 | `pdf2epub_assemble` | `runId` | 缺页拒绝；全了就写 `.epub` / `.book.json` / `.report.json` |
+| `pdf2epub_review` | `runId`、`chapter`（可省） | 章节级模型复核输入：按章返回块序列（全局 index/类型/文本/页码） |
+| `pdf2epub_review_submit` | `runId`、`decisions` | 存储复核决定（改类型/joinPrev/锚定式小修），组装时自动应用 |
 
 `begin` 的参数语义：
 
 - `pages` / `excludePages` 语法 `"1-5,31-35,73"`（1 起、逗号分隔、闭区间），省略即全书；也接受全角数字、`，`、`、` 和全角/长破折号。
-- `model` 覆盖配置的 `primaryModel`；主会话派子代理时要用同一个模型。
-- `model` 和 `primaryModel` 都为空时是**纯 OCR 运行**：缓存目录叫 `150-ocr`，`pdf2epub_page` 对没有文本层的页**不发图**（回 `mode: "ocr"` 加一句走脚本的提示），页记录的 `source` 记为 `ocr`，整本没有一个模型调用。
+- 纯 OCR 运行：缓存目录叫 `150-ocr`，`pdf2epub_page` 对没有文本层的页**不发图**（回 `mode: "ocr"` 加一句走脚本的提示；无 OCR Key 时例外，回页图由主会话转录），页记录的 `source` 记为 `ocr`，整本没有一个模型调用。
 - 纯 OCR 运行遇到文本层可信的页，由插件**按规则直接转写**：`page` 返回 `mode: "auto"` 和一个 `blocksPath`，把文件原样交给 `submit` 即可，同样没有模型调用（规则见下节「排版书」）。
 - `cover` 用第 1 页渲染封面 PNG（长边约 1400px）；`textLayer: false` 强制每页都走图片。
 - 页数硬上限 5000。
@@ -145,7 +145,7 @@ python skills/pdf2epub/ocr-source.py --manifest work/pages.json --out work/block
 pdf2epub_submit(runId, pages=[{page: 1, blocksPath: "work/blocks/00001.json"}, ...])
 ```
 
-`blocksPath` 让插件读文件而不是收内联 JSON：页文字不进对话，八页一批也只有八个路径；文件缺失或脚本写了 `error` 的页会被拒，不会悄悄进书。页记录里的 `source` 写成 `ocr`，和模型转写的 `vlm` 分开记账。映射规则、叶码剔除与已知短板（表格合并单元格、脚注跨页续接）见 [`skills/pdf2epub/SKILL.md`](skills/pdf2epub/SKILL.md)。
+`blocksPath` 让插件读文件而不是收内联 JSON：页文字不进对话，整本一次也只是一列路径；文件缺失或脚本写了 `error` 的页会被拒，不会悄悄进书。页记录里的 `source` 写成 `ocr`，和模型转写的 `vlm` 分开记账。映射规则、叶码剔除与已知短板（表格合并单元格、脚注跨页续接）见 [`skills/pdf2epub/SKILL.md`](skills/pdf2epub/SKILL.md)。
 
 ### 排版书：规则直接出块
 
@@ -204,7 +204,7 @@ begin(pages:"1-40")  →  begin(pages:"41-80")  →  …  →  begin(pages:"1-76
 
 ## `.epub` 在 DSH 里阅读
 
-文件树点开任意 `.epub`（文件 ≤64 MiB）即可：客户端注册 `documentPreviews` 的 `epub` 扩展名（`extensions` / `binaryExtensions` 均为 `['epub']`，`loading: 'renderer'`），宿主 `GET /dsh-pdf2epub/epub?path=…` 解包 OPF、spine 和 nav，返回标题、目录、章节 HTML、CSS 和图片。图片作为 data URL 内联（单图 ≤2 MiB、累计 ≤24 MiB、解压总量 ≤256 MiB，超预算的图跳过），客户端把书的样式作用到 `.p2e-book` 容器并按标签 / 属性白名单重建正文。路径可绝对；工作区相对路径要带 `sessionId`，宿主按该会话工作目录解析。宿主没有 `documentPreviews` 服务时预览跳过，插件其余部分不受影响。
+文件树点开任意 `.epub`（上限 20 GiB，实际只剩宿主内存本身作限）即可：客户端注册 `documentPreviews` 的 `epub` 扩展名（`extensions` / `binaryExtensions` 均为 `['epub']`，`loading: 'renderer'`），宿主 `GET /dsh-pdf2epub/epub?path=…` 解包 OPF、spine 和 nav：默认只返回元数据、目录、CSS 与章节桩（无正文无图片），翻到哪章再以 `&chapter=<id>` 按章取正文和该章图片（服务端缓存最近一本书的解包结果，翻章不重复解压）。图片作为 data URL 内联（单图、累计与解压总量上限均为 20 GiB，超预算的图跳过）——实际上限就是宿主内存，超大文件整本读进内存做预览，机器内存不足时仍可能卡顿。客户端把书的样式作用到 `.p2e-book` 容器并按标签 / 属性白名单重建正文。路径可绝对；工作区相对路径要带 `sessionId`，宿主按该会话工作目录解析。宿主没有 `documentPreviews` 服务时预览跳过，插件其余部分不受影响。
 
 > **实测状态**：desktop profile 下从文件树或 `present` 卡片点开 `.epub` 可正常阅读。
 

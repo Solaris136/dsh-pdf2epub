@@ -16,7 +16,9 @@
  * hand-written client cannot mount a `ctx.remote` namespace without Typert
  * codegen (contract §9). The one route matches `src/host/server.js`:
  *   GET  /dsh-pdf2epub/epub?sessionId=<sid>&path=<path>
- *                                      -> { ok, title, author, language, toc, chapters, css, images }
+ *                                      -> meta: { ok, title, author, language, toc, chapters (html stubs), css }
+ *   GET  /dsh-pdf2epub/epub?sessionId=<sid>&path=<path>&chapter=<id>
+ *                                      -> one chapter body plus only its images
  *
  * `sessionId` is what makes the preview work: the address the body receives
  * carries the *workspace-relative* tail of a file the reader clicked, and the
@@ -1512,6 +1514,34 @@ async function fetchEpubBook(target: DocumentTarget, signal: AbortSignal): Promi
   }
 }
 
+/**
+ * Fetch one chapter body (with only its images) for the lazy reader.
+ *
+ * The meta payload's chapters are stubs (`html: ''`); the reader calls this
+ * the first time it reaches a chapter and merges the returned body into its
+ * book state, so revisits never refetch. A payload that already carries the
+ * body (older Host, tests) simply never reaches this function.
+ *
+ * @param target - what to open.
+ * @param chapterId - spine chapter id (`ch001`, …) from the meta payload.
+ * @param signal - cancellation for unmount / chapter switch.
+ * @returns the fetched chapter with its images already rewritten to data URLs.
+ */
+async function fetchEpubChapter(target: DocumentTarget, chapterId: string, signal: AbortSignal): Promise<EpubChapter> {
+  const parameters: string[] = []
+  if (target.sessionId !== '') parameters.push(`sessionId=${encodeURIComponent(target.sessionId)}`)
+  parameters.push(`path=${encodeURIComponent(target.path)}`)
+  parameters.push(`chapter=${encodeURIComponent(chapterId)}`)
+  const query = `${EPUB_PATH}?${parameters.join('&')}`
+  const book = normalizeEpub(await requestJson(query, { signal, cache: 'no-store' }))
+  const fetched = book.chapters.find(chapter => chapter.id === chapterId) ?? book.chapters[0]
+  if (fetched === undefined) throw new Error('chapter not found')
+  return {
+    ...fetched,
+    html: rewriteImages(stripActiveMarkup(fetched.html), book.images, fetched.href),
+  }
+}
+
 /* ---------------------------------------------------------- locale helpers */
 
 /** Localised copy for one key, with `{name}` placeholders filled. */
@@ -1806,7 +1836,19 @@ function pickThemeTokens(probe: Element | null): ThemeTokens {
 
 /* ------------------------------------------------------------- plugin entry */
 
-const loader = typeof window === 'undefined' ? undefined : window.__ModuleLoader__
+/* The page-load path exposes the loader as `window.__ModuleLoader__`; the
+ * plugin sync/reload path executes the bundle in a context whose global is
+ * not `window`, with the loader on `globalThis` instead. Accept either: a
+ * bundle that only checks `window` dies before registering there, and the
+ * .epub preview silently vanishes from the file tree. */
+const globalLoader = (globalThis as unknown as { __ModuleLoader__?: typeof window.__ModuleLoader__ }).__ModuleLoader__
+/* The sync/reload loader may also pass the loader as a wrapper parameter
+ * (`(function (__ModuleLoader__) { …bundle… })(loader)`), where neither
+ * `window` nor `globalThis` carries it. The typeof guard reads the bare
+ * identifier safely when no such parameter exists. */
+declare const __ModuleLoader__: typeof window.__ModuleLoader__ | undefined
+const bareLoader = typeof __ModuleLoader__ !== 'undefined' ? __ModuleLoader__ : undefined
+const loader = (typeof window === 'undefined' ? undefined : window.__ModuleLoader__) ?? globalLoader ?? bareLoader
 if (loader === undefined) {
   throw new Error('dsh-pdf2epub: the client bundle needs window.__ModuleLoader__ (web platform only)')
 }
@@ -2123,18 +2165,27 @@ loader.load({
         reader.showRow === true
           ? h(
             'div',
-            { style: { display: 'flex', flex: '1 1 auto', minHeight: 0 } },
+            { style: { display: 'flex', flex: '1 1 auto', minHeight: 0, position: 'relative' } }, 
             tocItems.length > 0
               ? h(
                 'nav',
                 {
                   'aria-label': reader.tocLabel,
                   style: {
-                    flex: tocCollapsed ? '0 0 0px' : '0 0 210px',
+                    position: 'absolute',
+                    left: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: 240,
+                    zIndex: 6,
+                    transform: tocCollapsed ? 'translateX(-105%)' : 'translateX(0)',
+                    transition: 'transform 0.18s ease',
                     minHeight: 0,
                     overflow: 'auto',
-                    padding: tocCollapsed ? 0 : '8px 6px',
-                    borderRight: tocCollapsed ? 'none' : '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1))',
+                    padding: '8px 6px',
+                    background: theme.bg,
+                    boxShadow: tocCollapsed ? 'none' : '8px 0 24px rgba(0, 0, 0, 0.18)',
+                    borderRight: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1))',
                   },
                 },
                 tocItems.map(item => h(
@@ -2150,7 +2201,7 @@ loader.load({
                       boxSizing: 'border-box',
                       margin: '1px 0',
                       padding: '6px 9px',
-                      paddingLeft: 9 + (Math.max(1, item.level ?? 1) - 1) * 10,
+                      paddingLeft: 9 + (Math.max(1, item.level ?? 1) - 1) * 16,
                       border: 'none',
                       borderRadius: 6,
                       textAlign: 'left',
@@ -2164,7 +2215,7 @@ loader.load({
                       color: item.index === activeIndex
                         ? 'var(--dsw-alias-label-primary, inherit)'
                         : 'var(--dsw-alias-label-secondary, inherit)',
-                      fontWeight: item.index === activeIndex ? 600 : 400,
+                      fontWeight: item.index === activeIndex ? 600 : (item.level ?? 1) <= 1 ? 600 : 400,
                     },
                   },
                   item.title === '' ? `${item.index + 1}` : item.title,
@@ -2180,11 +2231,12 @@ loader.load({
               },
               chapter === null
                 ? reader.chapterFallback ?? null
-                : h('article', {
-                  className: READER_CLASS,
-                  lang: reader.articleLang,
-                  dangerouslySetInnerHTML: { __html: chapter.html },
-                }),
+                : h('div', { style: { maxWidth: 760, margin: '0 auto', padding: '16px 20px 30px' } },
+                  h('article', {
+                    className: READER_CLASS,
+                    lang: reader.articleLang,
+                    dangerouslySetInnerHTML: { __html: chapter.html },
+                  })),
             ),
           )
           : null,
@@ -2289,7 +2341,9 @@ loader.load({
 
         const [state, setState] = React.useState<PreviewState>({ phase: 'loading', book: null, error: null })
         const [activeChapter, setActiveChapter] = React.useState<number>(0)
-        const [tocCollapsed, setTocCollapsed] = React.useState<boolean>(false)
+        const [chapterLoading, setChapterLoading] = React.useState<boolean>(false)
+        const [pendingAnchor, setPendingAnchor] = React.useState<string | null>(null)
+        const [tocCollapsed, setTocCollapsed] = React.useState<boolean>(true)
         const [nonce, setNonce] = React.useState<number>(0)
         const [theme, setTheme] = React.useState<ThemeTokens>({ bg: 'inherit', color: 'inherit' })
         const rootRef = React.useRef<HTMLElement | null>(null)
@@ -2354,6 +2408,10 @@ loader.load({
         const chapters = book === null ? [] : book.chapters
         const activeIndex = chapters.length === 0 ? 0 : clampChapter(activeChapter, chapters.length)
         const chapter = chapters.length === 0 ? null : chapters[activeIndex]
+
+        // While the active chapter body is still in flight its stub renders
+        // nothing; hand the reader a null chapter so the loading fallback shows.
+        const chapterForReader = chapter !== null && chapter.html === '' && chapterLoading ? null : chapter
         const tocItems = buildTocItems(book)
 
         /** Jump to one chapter, clamped to the list (shared by TOC and pager). */
@@ -2393,6 +2451,83 @@ loader.load({
           if (node !== null && node !== undefined) node.scrollTop = 0
         }, [activeIndex, book])
 
+        // Lazy chapters: meta stubs carry `html: ''`, so fetch the active
+        // chapter's body the first time the reader reaches it and merge it
+        // into the loaded book; revisits reuse the merged copy. A payload
+        // that already carries bodies never enters this path.
+        React.useEffect(() => {
+          if (book === null || chapter === null || chapter.html !== '') return undefined
+          const controller = new AbortController()
+          const timer = setTimeout(() => controller.abort(), 30000)
+          let cancelled = false
+          setChapterLoading(true)
+          void fetchEpubChapter({ path: filePath, sessionId }, chapter.id, controller.signal).then(
+            (fetched) => {
+              clearTimeout(timer)
+              if (cancelled) return
+              setChapterLoading(false)
+              setState((prev) => {
+                if (prev.book === null) return prev
+                return {
+                  ...prev,
+                  book: {
+                    ...prev.book,
+                    chapters: prev.book.chapters.map((entry, index) => (index === activeIndex ? fetched : entry)),
+                  },
+                }
+              })
+            },
+            () => {
+              clearTimeout(timer)
+              if (!cancelled) setChapterLoading(false)
+            },
+          )
+          return () => {
+            cancelled = true
+            clearTimeout(timer)
+            controller.abort()
+          }
+        }, [book, activeIndex, filePath, sessionId])
+
+        // Prefetch the neighbouring chapters once the active one settles, so
+        // a flip is instant instead of a fresh round-trip. Merges only; never
+        // drives the loading state, and failures are left for the real fetch.
+        React.useEffect(() => {
+          if (book === null || chapter === null || chapter.html === '') return undefined
+          const controller = new AbortController()
+          let cancelled = false
+          const timer = setTimeout(() => {
+            for (const delta of [1, -1]) {
+              const at = activeIndex + delta
+              if (at < 0 || at >= book.chapters.length) continue
+              const target = book.chapters[at]
+              if (target === undefined || target.html !== '') continue
+              void fetchEpubChapter({ path: filePath, sessionId }, target.id, controller.signal).then(
+                (fetched) => {
+                  if (cancelled) return
+                  setState((prev) => {
+                    if (prev.book === null) return prev
+                    return {
+                      ...prev,
+                      book: {
+                        ...prev.book,
+                        chapters: prev.book.chapters.map((entry, index) => (index === at ? fetched : entry)),
+                      },
+                    }
+                  })
+                },
+                () => { /* the on-demand fetch reports failures when reached */ },
+              )
+            }
+          }, 250)
+          return () => {
+            cancelled = true
+            clearTimeout(timer)
+            controller.abort()
+          }
+        }, [book, activeIndex, filePath, sessionId])
+
+
         /** Retry through the owner, so the toolbar and this button agree. */
         const reload = (): void => {
           if (renderer && typeof content.reload === 'function') {
@@ -2403,9 +2538,63 @@ loader.load({
         }
 
         /**
+         * First element with this `id` under `root` (walked, not queried, so
+         * ids with CSS-special characters need no escaping).
+         */
+        const findAnchorElement = (root: unknown, id: string): { scrollIntoView?: unknown } | null => {
+          try {
+            const stack: unknown[] = [root]
+            while (stack.length > 0) {
+              const node = stack.pop() as { id?: unknown; childNodes?: ArrayLike<unknown> } | null
+              if (node === null || typeof node !== 'object') continue
+              if (node.id === id) return node as { scrollIntoView?: unknown }
+              const children = node.childNodes
+              if (children !== undefined && children !== null) {
+                for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i])
+              }
+            }
+          } catch {
+            return null
+          }
+          return null
+        }
+
+        /** Scroll the paragraph/section carrying `id` into view, when present. */
+        const scrollToAnchor = (id: string): boolean => {
+          const found = findAnchorElement(contentRef.current, id)
+          if (found === null) return false
+          try {
+            if (typeof found.scrollIntoView === 'function') (found.scrollIntoView as (o: unknown) => void)({ block: 'start' })
+          } catch {
+            return false
+          }
+          return true
+        }
+
+        /**
+         * A cross-chapter fragment waits here until its chapter has rendered,
+         * then the effect below scrolls to it (footnotes/endnotes commonly
+         * live at the chapter tail, far below the fold).
+         */
+        React.useEffect(() => {
+          if (pendingAnchor === null) return undefined
+          if (scrollToAnchor(pendingAnchor)) {
+            setPendingAnchor(null)
+            return undefined
+          }
+          // The chapter body may still be in flight (lazy stub) or the id may
+          // simply not exist in this chapter: only give up once the body is
+          // actually on screen, or the effect would fire before every fetch.
+          if (!chapterLoading && chapter !== null && chapter.html !== '') setPendingAnchor(null)
+          return undefined
+        }, [pendingAnchor, activeIndex, book, chapterLoading])
+
+        /**
          * In-book links stay inside the reader: a chapter cross-reference moves
          * the reading position instead of navigating the whole app away from
-         * the tab. Anything else is swallowed rather than followed.
+         * the tab, and a `#fragment` (footnote/endnote refs, backlinks) scrolls
+         * to its element — in this chapter directly, in another chapter once
+         * that chapter renders. Anything else is swallowed rather than followed.
          */
         const onContentClick = (event: unknown): void => {
           const source = event !== null && typeof event === 'object'
@@ -2420,8 +2609,22 @@ loader.load({
             ? (anchor as { getAttribute(name: string): string }).getAttribute('href')
             : ''
           if (href === '') return
-          const index = chapterIndexOf(chapters, '', href)
-          if (index >= 0) selectChapter(index)
+          const hashAt = href.indexOf('#')
+          const pathPart = hashAt >= 0 ? href.slice(0, hashAt) : href
+          let fragment = hashAt >= 0 ? href.slice(hashAt + 1) : ''
+          if (fragment !== '') {
+            try { fragment = decodeURIComponent(fragment) } catch { /* keep raw */ }
+          }
+          if (pathPart === '') {
+            if (fragment !== '' && !scrollToAnchor(fragment)) setPendingAnchor(fragment)
+            return
+          }
+          const index = chapterIndexOf(chapters, '', pathPart)
+          if (index >= 0) {
+            if (fragment !== '') setPendingAnchor(fragment)
+            selectChapter(index)
+            if (index === activeIndex && fragment !== '' && scrollToAnchor(fragment)) setPendingAnchor(null)
+          }
         }
 
         const failed = state.phase === 'failed'
@@ -2510,7 +2713,7 @@ loader.load({
             chapters,
             activeIndex,
             onSelect: selectChapter,
-            chapter,
+            chapter: chapterForReader,
             contentRef,
             onContentClick,
             boxStyle: { margin: 0, border: 'none', borderRadius: 0 },
@@ -2527,7 +2730,7 @@ loader.load({
             chapterFallback: h(
               'div',
               { style: { padding: 18, fontSize: 13, color: 'var(--dsw-alias-label-tertiary, inherit)' } },
-              t('reader.empty'),
+              chapterLoading ? t('reader.loading') : t('reader.empty'),
             ),
           })
           : h(
@@ -2975,59 +3178,81 @@ loader.load({
       // take the reader with it. The outer fence catches the probe itself, the
       // inner one catches each registration, and neither rethrows: a broken
       // preview costs the preview and nothing else.
+      // `documentPreviews` is provided by the core sidebar-documentpreview
+      // plugin, which applies AFTER this immediately-tier bundle. Probing it
+      // once at apply time therefore always misses in the shipped GUI, so the
+      // registration rides `ctx.inject` (the core's own pattern): the callback
+      // runs whenever the service lands, and never runs at all on a Host that
+      // does not serve it. Hosts/stubs without `ctx.inject` fall back to the
+      // direct probe for a service that is already present.
+      const registerPreview = (scopeCtx: ClientContext, previewService: DocumentPreviewService): void => {
+        const Preview = createPreview(t)
+        // Metadata first: the body is keyed by the renderer id, so mounting the
+        // body before the id exists would only produce an orphan occupant.
+        scopeCtx.effect(() => {
+          try {
+            const dispose = previewService.register({
+              id: EPUB_PREVIEW_ID,
+              extensions: ['epub'],
+              // Subset of `extensions` (the registry throws otherwise); it also
+              // keeps `.epub` out of the plain-text fallback's candidate list.
+              binaryExtensions: ['epub'],
+              // Product-external type: the highest tier, ahead of every built-in.
+              priority: 'extension',
+              title: () => {
+                const label = t(PREVIEW_TITLE_KEY)
+                return label === PREVIEW_TITLE_KEY ? PREVIEW_TITLE_FALLBACK : label
+              },
+              // The body fetches the unpacked book itself and drives loaded/failed.
+              loading: 'renderer',
+              // `wrap` is "does this implementation consume the document's wrap
+              // preference" (`registry.ts`): the reader applies its own
+              // typography, so it does not.
+              wrap: false,
+            })
+            return typeof dispose === 'function' ? dispose as () => void : () => {}
+          } catch (error) {
+            // A second `apply` on one page (HMR, a duplicated loader entry)
+            // meets the registry's single-occupant rule. The first
+            // registration still owns `.epub`.
+            warnPreviewOnce(
+              'dsh-pdf2epub: the ".epub" document preview could not be registered; any existing registration is kept.',
+              error,
+            )
+            return () => {}
+          }
+        }, 'pdf2epub: epub document preview')
+        scopeCtx.effect(() => {
+          try {
+            return registerSlot(scopeCtx, 'sidebar.right.tab.document', { key: EPUB_PREVIEW_ID, locale: LOCALE_NS }, Preview)
+          } catch (error) {
+            warnPreviewOnce(
+              'dsh-pdf2epub: the ".epub" reading body could not be registered.',
+              error,
+            )
+            return () => {}
+          }
+        }, 'pdf2epub: epub reader body')
+      }
       try {
-        const previews = clientService(ctx, 'documentPreviews') as DocumentPreviewService | undefined
-        if (previews !== undefined && typeof previews === 'object' && typeof previews.register === 'function') {
-          // Aliased with its declared (non-optional) type: the effect bodies run
-          // later, so the probed service is captured rather than re-narrowed.
-          const previewService: DocumentPreviewService = previews
-          const Preview = createPreview(t)
-          // Metadata first: the body is keyed by the renderer id, so mounting the
-          // body before the id exists would only produce an orphan occupant.
-          ctx.effect(() => {
-            try {
-              const dispose = previewService.register({
-                id: EPUB_PREVIEW_ID,
-                extensions: ['epub'],
-                // Subset of `extensions` (the registry throws otherwise); it also
-                // keeps `.epub` out of the plain-text fallback's candidate list.
-                binaryExtensions: ['epub'],
-                // Product-external type: the highest tier, ahead of every built-in.
-                priority: 'extension',
-                title: () => {
-                  const label = t(PREVIEW_TITLE_KEY)
-                  return label === PREVIEW_TITLE_KEY ? PREVIEW_TITLE_FALLBACK : label
-                },
-                // The body fetches the unpacked book itself and drives loaded/failed.
-                loading: 'renderer',
-                // `wrap` is "does this implementation consume the document's wrap
-                // preference" (`registry.ts`): the reader applies its own
-                // typography, so it does not.
-                wrap: false,
-              })
-              return typeof dispose === 'function' ? dispose as () => void : () => {}
-            } catch (error) {
-              // A second `apply` on one page (HMR, a duplicated loader entry)
-              // meets the registry's single-occupant rule. The first
-              // registration still owns `.epub`.
-              warnPreviewOnce(
-                'dsh-pdf2epub: the ".epub" document preview could not be registered; any existing registration is kept.',
-                error,
-              )
-              return () => {}
+        const injectChild = (ctx as unknown as {
+          inject?: (
+            names: string[],
+            callback: (scoped: ClientContext & { documentPreviews?: DocumentPreviewService }) => unknown,
+          ) => unknown
+        }).inject
+        if (typeof injectChild === 'function') {
+          injectChild.call(ctx, ['documentPreviews'], (scoped) => {
+            const previews = clientService(scoped, 'documentPreviews') as DocumentPreviewService | undefined
+            if (previews !== undefined && previews !== null && typeof previews === 'object' && typeof previews.register === 'function') {
+              registerPreview(scoped, previews)
             }
-          }, 'pdf2epub: epub document preview')
-          ctx.effect(() => {
-            try {
-              return registerSlot(ctx, 'sidebar.right.tab.document', { key: EPUB_PREVIEW_ID, locale: LOCALE_NS }, Preview)
-            } catch (error) {
-              warnPreviewOnce(
-                'dsh-pdf2epub: the ".epub" reading body could not be registered.',
-                error,
-              )
-              return () => {}
-            }
-          }, 'pdf2epub: epub reader body')
+          })
+        } else {
+          const previews = clientService(ctx, 'documentPreviews') as DocumentPreviewService | undefined
+          if (previews !== undefined && previews !== null && typeof previews === 'object' && typeof previews.register === 'function') {
+            registerPreview(ctx, previews)
+          }
         }
       } catch (error) {
         warnPreviewOnce(

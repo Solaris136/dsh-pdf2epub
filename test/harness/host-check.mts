@@ -1,7 +1,7 @@
 /**
  * Self-test for the dsh-pdf2epub Host entry (`index.js` + `src/host/server.js`).
  *
- * What is left of the Host surface is the five `pdf2epub_*` page-service tools,
+ * What is left of the Host surface is the seven `pdf2epub_*` page-service tools,
  * the bundled skill, and one route — `GET /dsh-pdf2epub/epub`, which feeds the
  * `.epub` document preview. The sidebar panel and the five routes it polled are
  * retired, so this file pins the *absence* of those routes as well.
@@ -14,6 +14,8 @@
  */
 
 import assert from 'node:assert/strict'
+import { statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -155,7 +157,19 @@ const CONFIG = {
   textLayer: true,
 }
 
+const credPath = path.join(homedir(), '.dsh-pdf2epub', 'ocr-credentials.json')
+const credState = () => {
+  try {
+    const s = statSync(credPath)
+    return { exists: true, size: s.size, mtimeMs: s.mtimeMs }
+  } catch {
+    return { exists: false, size: 0, mtimeMs: 0 }
+  }
+}
+const credBefore = credState()
 plugin.apply(ctx, CONFIG)
+assert.deepEqual(credState(), credBefore, 'apply without an ocrApiKey field must not touch the credentials file')
+ok('0  apply without ocrApiKey leaves the credentials file untouched')
 
 console.log('=== plugin surface ===')
 console.log(`name       : ${plugin.name}`)
@@ -166,10 +180,10 @@ console.log('')
 
 /* 1. the tools ------------------------------------------------------------ */
 
-const TOOL_NAMES = ['pdf2epub_begin', 'pdf2epub_status', 'pdf2epub_page', 'pdf2epub_submit', 'pdf2epub_assemble']
-assert.equal(recorded.tools.length, TOOL_NAMES.length, 'the page service must register five tools')
+const TOOL_NAMES = ['pdf2epub_begin', 'pdf2epub_status', 'pdf2epub_page', 'pdf2epub_submit', 'pdf2epub_assemble', 'pdf2epub_review', 'pdf2epub_review_submit']
+assert.equal(recorded.tools.length, TOOL_NAMES.length, 'the page service must register seven tools')
 assert.deepEqual(recorded.tools.map(tool => tool.name), TOOL_NAMES)
-ok('1  five page-service tools register', TOOL_NAMES.join(', '))
+ok('1  seven page-service tools register', TOOL_NAMES.join(', '))
 
 const byName = new Map(recorded.tools.map(tool => [tool.name, tool]))
 assert.deepEqual(byName.get('pdf2epub_begin').parameters.required, ['input'])

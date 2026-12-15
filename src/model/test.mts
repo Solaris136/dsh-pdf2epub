@@ -13,6 +13,7 @@ import { countableCharacters, normalizeBlock, parsePageJson, stripToJson } from 
 import {
   buildChapters,
   escapeHtml,
+  findSuspectedTypos,
   flattenPages,
   looksLikeContinuation,
   pageCarriesRunningText,
@@ -480,6 +481,53 @@ test('renderChapterHtml pairs repeated markers by order, not by first match (foo
   assert.match(html, /第二页的正文<a class="noteref" id="fnref2" href="#fn2"/)
 })
 
+test('renderChapterHtml splits one OCR footnote block holding several notes (footnotes 8)', () => {
+  // OCR layout groups a page's notes into ONE footnote block (①… ②… ③…);
+  // every note must still get its own endnote entry and its own links.
+  const chapter = {
+    title: 'T',
+    level: 1,
+    blocks: [
+      { type: 'p', text: '费尔干纳①，锡尔河②，中世纪的名称③。' },
+      { type: 'footnote', text: '① 谓费尔干纳谷地长约160英里。 ② 锡尔河的中世纪名称。 ③ 赭时河。' },
+    ],
+  }
+  const html = renderChapterHtml(chapter)
+  assert.match(html, /费尔干纳<a class="noteref" id="fnref1" href="#fn1"[^>]*>①<\/a>/)
+  assert.match(html, /锡尔河<a class="noteref" id="fnref2" href="#fn2"[^>]*>②<\/a>/)
+  assert.match(html, /中世纪的名称<a class="noteref" id="fnref3" href="#fn3"[^>]*>③<\/a>/)
+  assert.equal(html.match(/<p class="endnote" id="fn\d+">/g)?.length, 3)
+  assert.match(html, /<p class="endnote" id="fn2"><a class="noteback" href="#fnref2"[^>]*>②<\/a> 锡尔河的中世纪名称。<\/p>/)
+})
+
+test('renderChapterHtml renumbers repeated per-page markers sequentially (footnotes 9)', () => {
+  // Both notes are printed ① (numbering restarts each page); the list and the
+  // in-text references show them renumbered ①, ② in chapter order.
+  const chapter = {
+    title: 'T',
+    level: 1,
+    blocks: [
+      { type: 'p', text: '第一页的正文①。第二页的正文①。' },
+      { type: 'footnote', text: '① 第一页的注。' },
+      { type: 'footnote', text: '① 第二页的注。' },
+    ],
+  }
+  const html = renderChapterHtml(chapter)
+  assert.match(html, /第一页的正文<a class="noteref" id="fnref1" href="#fn1"[^>]*>①<\/a>/)
+  assert.match(html, /第二页的正文<a class="noteref" id="fnref2" href="#fn2"[^>]*>②<\/a>/)
+  assert.match(html, /<p class="endnote" id="fn2"><a class="noteback" href="#fnref2"[^>]*>②<\/a> 第二页的注。<\/p>/)
+})
+
+test('findSuspectedTypos flags remaining confusions and OCR dropouts (typos 1)', () => {
+  const found = findSuspectedTypos([
+    { id: 'ch001', title: 'T', html: '<p>他去了儿亿。自己经商多年，己经是熟路。每…个新时代都企图奏出新的旋律。</p>' },
+  ])
+  assert.ok(found.some(typo => typo.suggestion.includes('几亿')), JSON.stringify(found))
+  assert.ok(found.some(typo => typo.suggestion === '已经'), JSON.stringify(found))
+  assert.ok(found.some(typo => typo.suggestion.includes('回看原图')), JSON.stringify(found))
+  assert.ok(!found.some(typo => typo.snippet.includes('自己经商') && typo.snippet.indexOf('己经') < typo.snippet.indexOf('自己经')), 'legit 自己经商 is not flagged')
+})
+
 test('flattenPages turns a heading that is the rest of a sentence into prose (headings 1)', () => {
   // 《巴布尔回忆录》 page 60 verbatim: one sentence printed across a page break,
   // whose second half the model set apart and reported as an `h3`.
@@ -538,6 +586,179 @@ test('flattenPages keeps a heading that closes a bracket with a full stop inside
   ])
   assert.equal(flat.blocks[1].type, 'h2')
   assert.equal(flat.proseHeadings, 0)
+})
+
+test('flattenPages keeps a long dated year heading after an unfinished paragraph (headings 9)', () => {
+  // 《巴布尔回忆录》p379: the 915 section's last paragraph ends mid-sentence
+  // (`…但却成为一件具有`) and the next heading is the 916 year title. Sewing
+  // that title into the prose deleted the whole year tier from the book.
+  const flat = flattenPages([
+    { page: 1, blocks: [{ type: 'p', text: '同年，巴布尔与海答儿开始有了交谊，这件事本身虽不过是一件关乎这个小孩安全的小事，但却成为一件具有' }] },
+    { page: 2, blocks: [
+      { type: 'h2', text: '回历九一六年（公元1510年4月11日至公元1511年3月31日）' },
+      { type: 'p', text: '在喀布尔安静地过了半年多。' },
+    ] },
+  ])
+  assert.equal(flat.blocks[1].type, 'h2')
+  assert.equal(flat.proseHeadings, 0)
+})
+
+test('flattenPages promotes a page-head chapter-title paragraph to h1 (headings 10)', () => {
+  // 《欧洲风化史·风流世纪》p178: the chapter-4 title page came back as a lone
+  // `p` block, so no chapter ever opened for 第四章爱情 and the title was
+  // buried inside the previous chapter.
+  const flat = flattenPages([
+    { page: 1, blocks: [{ type: 'p', text: '第三章的正文到这里结束。' }] },
+    { page: 2, blocks: [
+      { type: 'p', text: '第四章爱情' },
+      { type: 'p', text: '爱情的正文开始了。' },
+    ] },
+  ])
+  assert.equal(flat.blocks[0].type, 'p', 'a body sentence that merely starts with a chapter reference stays prose')
+  assert.equal(flat.blocks[1].type, 'h1')
+  const chapters = buildChapters(flat.blocks, { splitLevel: 2 })
+  assert.equal(chapters.length, 2)
+  assert.equal(chapters[1].title, '第四章爱情')
+})
+
+test('flattenPages demotes a sentence-tail heading to its own paragraph (headings 11)', () => {
+  // 《风流世纪》's lead-ins (这不难解释。/ 《美的侍者》中说：) were typed as
+  // headings and opened pseudo-chapters in the contents.
+  const flat = flattenPages([
+    { page: 1, blocks: [{ type: 'p', text: '上一段到这里就结束了。' }] },
+    { page: 2, blocks: [
+      { type: 'h2', text: '这不难解释。' },
+      { type: 'p', text: '后面的正文。' },
+    ] },
+  ])
+  assert.equal(flat.blocks[1].type, 'p')
+  assert.equal(flat.blocks[0].text, '上一段到这里就结束了。', 'not sewn into the paragraph above')
+  assert.equal(buildChapters(flat.blocks, { splitLevel: 2 }).length, 1)
+})
+
+test('flattenPages sews a paragraph across a plate and the caption renders once (plates 1)', () => {
+  // 《风流世纪》p16: the plate interrupts the sentence `…那只` | plate |
+  // `是他的功劳。`, and its caption was printed a second time as a paragraph.
+  const flat = flattenPages([
+    { page: 1, blocks: [{ type: 'p', text: '古代英雄的时代如果复兴，那只' }] },
+    { page: 2, blocks: [
+      { type: 'figure', text: '', image: 'images/fig-2-1.png' },
+      { type: 'caption', text: '玛丽·安托瓦奈特胸像' },
+      { type: 'p', text: '是他的功劳。' },
+      { type: 'p', text: '不管是在意念中还是在实际上，没有任何人高于君主。' },
+    ] },
+  ])
+  assert.ok(flat.blocks[0].text.includes('那只是他的功劳。'), flat.blocks[0].text)
+  const html = renderChapterHtml({ title: 'T', level: 1, blocks: flat.blocks })
+  assert.equal(html.match(/玛丽·安托瓦奈特胸像/g)?.length, 2, 'alt + figcaption only')
+  assert.ok(!html.includes('<p>玛丽·安托瓦奈特胸像</p>'))
+})
+
+test('renderChapterHtml drops engraving lettering carried as figure text (plates 2)', () => {
+  // 《风流世纪》p53: the figure block's own text is the lettering engraved in
+  // the plate (`4laGrande Confrere C 2h 421 5ca09`); the printed caption is
+  // the caption block after it and is the only line the reader should see.
+  const html = renderChapterHtml({
+    title: 'T',
+    level: 1,
+    blocks: [
+      { type: 'figure', text: '4laGrande Confrere C 2h 421 5ca09', image: 'images/fig-53-1.png' },
+      { type: 'caption', text: '所有男人的命运，1700年' },
+      { type: 'p', text: '正文。' },
+    ],
+  })
+  assert.ok(html.includes('<figcaption>所有男人的命运，1700年</figcaption>'), html)
+  assert.ok(!html.includes('Grande'), html)
+  assert.ok(!html.includes('421'), html)
+})
+
+test('flattenPages expands a printed contents paragraph into toc entries (toc 1)', () => {
+  // 《风流世纪》's contents page came back as one concatenated paragraph and
+  // landed in the prose of the following chapter.
+  const flat = flattenPages([
+    { page: 1, blocks: [
+      { type: 'h2', text: '目录' },
+      { type: 'p', text: '第一章君主专制时代1 君主专制时代 顺民心理 第二章新亚当和新夏娃77 女性隐秘美崇拜 第三章伤风败俗的服饰111 威严' },
+    ] },
+  ])
+  const tocBlocks = flat.blocks.filter(block => block.type === 'toc')
+  assert.ok(tocBlocks.length >= 4, `expected expanded toc blocks, got ${tocBlocks.length}`)
+  const html = renderChapterHtml({ title: '目录', level: 2, blocks: flat.blocks })
+  assert.ok(html.includes('<nav class="toc"'), html)
+  assert.ok(html.includes('第一章君主专制时代'))
+  assert.ok(html.includes('第二章新亚当和新夏娃'))
+  assert.ok(!html.includes('新亚当和新夏娃77'))
+})
+
+test('flattenPages folds the contents-page lead heading into the list (toc 2)', () => {
+  // 《风流世纪》's contents page carries `h2 前言` directly above the entries
+  // paragraph: that 前言 is the first printed entry, not the preface chapter,
+  // and opening a chapter on it swallowed the whole contents list.
+  const flat = flattenPages([
+    { page: 1, blocks: [{ type: 'p', text: '版权页正文。' }] },
+    { page: 2, blocks: [
+      { type: 'h2', text: '目录' },
+      { type: 'h2', text: '前言' },
+      { type: 'p', text: '第一章君主专制时代1 君主专制时代 顺民心理 第二章新亚当和新夏娃77 女性隐秘美崇拜 第三章伤风败俗的服饰111 威严' },
+    ] },
+  ])
+  const chapters = buildChapters(flat.blocks, { splitLevel: 2 })
+  assert.ok(!chapters.some(chapter => chapter.title === '前言'), chapters.map(chapter => chapter.title).join(','))
+  const contents = chapters.find(chapter => chapter.title === '目录')
+  assert.ok(contents !== undefined, 'the contents chapter exists')
+  const html = renderChapterHtml(contents)
+  assert.ok(html.includes('<nav class="toc"'), html)
+  assert.ok(html.indexOf('前言') >= 0 && html.indexOf('前言') < html.indexOf('第一章君主专制时代'), html)
+})
+
+test('buildChapters levels numbered chapters alike (S7)', () => {
+  const chapters = buildChapters([
+    { type: 'h2', text: '第一章君主专制时代', page: 1 },
+    { type: 'p', text: '甲。', page: 1 },
+    { type: 'h1', text: '第二章新亚当和新夏娃', page: 2 },
+    { type: 'p', text: '乙。', page: 2 },
+    { type: 'h2', text: '第三章伤风败俗的服饰', page: 3 },
+    { type: 'p', text: '丙。', page: 3 },
+  ], { splitLevel: 2 })
+  assert.deepEqual(chapters.map(chapter => chapter.level), [1, 1, 1])
+})
+
+test('buildChapters folds a prose-less section chapter into the next (S5)', () => {
+  // 《文艺复兴时代》's 《伦敦缩影》，爱克曼 is a divider title over one plate:
+  // as its own chapter it was an empty navigation entry between neighbours.
+  const chapters = buildChapters([
+    { type: 'h1', text: '第一部', page: 1 },
+    { type: 'p', text: '正文甲。', page: 1 },
+    { type: 'h2', text: '《伦敦缩影》，爱克曼', page: 2 },
+    { type: 'figure', text: '馆', page: 2 },
+    { type: 'h2', text: '下一节', page: 3 },
+    { type: 'p', text: '正文乙。', page: 3 },
+  ], { splitLevel: 2 })
+  assert.equal(chapters.length, 2)
+  assert.equal(chapters[1].title, '下一节')
+  assert.equal(chapters[1].blocks[0].type, 'h3')
+  assert.equal(chapters[1].blocks[0].text, '《伦敦缩影》，爱克曼')
+  assert.equal(chapters[1].blocks[1].type, 'figure')
+})
+
+test('buildChapters keeps a block-less parent heading superseded by its subsection (S6)', () => {
+  // 《巴布尔回忆录》's year headings are h2s immediately followed by their own
+  // first subsection h2, so the year chapter holds no blocks at all. Dropping
+  // it (the (ac) rule) deletes the whole year tier; promoting it to a level-1
+  // part title keeps the grouping in the navigation document.
+  const chapters = buildChapters([
+    { type: 'h1', text: '英译者补回历九一四年至九二五年', page: 1 },
+    { type: 'p', text: '补述的开头。', page: 1 },
+    { type: 'h2', text: '回历九一六年（公元1510年4月11日至公元1511年3月31日）', page: 2 },
+    { type: 'h2', text: '一、关于谋夫战役的消息', page: 2 },
+    { type: 'p', text: '在喀布尔安静地过了半年多。', page: 2 },
+  ], { splitLevel: 2 })
+  assert.equal(chapters.length, 3)
+  assert.equal(chapters[1].title, '回历九一六年（公元1510年4月11日至公元1511年3月31日）')
+  assert.equal(chapters[1].level, 2)
+  assert.equal(chapters[1].blocks.length, 0)
+  assert.equal(chapters[2].title, '一、关于谋夫战役的消息')
+  assert.equal(chapters[2].level, 3)
 })
 
 test('a demoted heading cannot open a chapter (headings 5)', () => {

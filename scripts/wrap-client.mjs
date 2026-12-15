@@ -14,9 +14,11 @@ let src = readFileSync(path, 'utf8');
 const mapLine = src.match(/\/\/# sourceMappingURL=.*$/m);
 if (mapLine) src = src.replace(mapLine[0], '').trimEnd() + '\n';
 if (src.startsWith('(function () {')) {
-  console.log('wrap-client: already wrapped, skipping');
+  console.error('wrap-client: already wrapped, skipping');
 } else {
   const wrapped = '(function () {\n' + src + '})();\n' + (mapLine ? mapLine[0] + '\n' : '');
   writeFileSync(path, wrapped);
-  console.log('wrap-client: wrapped dist/client.js in IIFE');
+  // stderr, not stdout: `npm pack --json` runs this build via prepare and
+  // parses its own stdout as JSON - chatter here corrupts that parse.
+  console.error('wrap-client: wrapped dist/client.js in IIFE');
 }

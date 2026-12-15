@@ -87,7 +87,11 @@ try {
 
 let pack
 try {
-  const parsed = JSON.parse(listing)
+  // `npm pack` runs the `prepare` build first, and anything the build
+  // prints to stdout lands before the JSON array; parse the array itself.
+  const jsonStart = listing.indexOf('[')
+  const jsonEnd = listing.lastIndexOf(']')
+  const parsed = JSON.parse(jsonStart >= 0 && jsonEnd > jsonStart ? listing.slice(jsonStart, jsonEnd + 1) : listing)
   pack = Array.isArray(parsed) ? parsed[0] : parsed
 } catch (error) {
   console.log(`FAIL  npm pack --json did not print JSON — ${error.message}`)
